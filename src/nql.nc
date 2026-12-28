@@ -4,22 +4,27 @@ import types
 import merkle
 import engine
 
-// StrataQL — Clean, zero-dependency multi-model query language for Strata.
+// StrataQL (Phase 2) — Multi-model query language for Strata.
 //
 // Supported commands:
 //   PUT <key> <value>
 //   PUTEX <key> <ttl_ms> <value>
 //   GET <key>
 //   DEL <key>
-//   SCAN [prefix]
+//   SCAN [prefix] [LIMIT <n>] [OFFSET <m>]
 //   CREATE TABLE <name>
+//   CREATE INDEX <table> <field>
+//   DROP INDEX <table> <field>
+//   INDEXES
 //   INSERT INTO <table> ID <id> VALUE <json>
-//   SELECT FROM <table> [WHERE <field> = <val>] [LIMIT <n>]
+//   SELECT FROM <table> [WHERE <field> (=|!=|>=|<=|>|<) <val>] [LIMIT <n>] [OFFSET <m>]
+//   COUNT FROM <table> [WHERE <field> (=|!=|>=|<=|>|<) <val>]
 //   DELETE FROM <table> ID <id>
 //   VEC PUT <id> <v1,v2,...> [META <json>]
 //   VEC SEARCH <v1,v2,...> TOP <k>
 //   AS OF <seq> GET <key>
 //   HISTORY <key>
+//   EXPORT
 //   VERIFY
 //   PROOF <seq>
 //   COMPACT
@@ -28,6 +33,14 @@ import engine
 pub struct NqlExecResult {
     db: StrataDb,
     res: QueryResult,
+}
+
+pub struct ParsedWhere {
+    field: str,
+    op: str,
+    val: str,
+    limit: i64,
+    offset: i64,
 }
 
 pub fn q_ok(db: StrataDb, body_json: str) -> NqlExecResult {
@@ -49,6 +62,74 @@ pub fn next_space(s: str, start: i64) -> i64 {
     return find_char(s, " ", start)
 }
 
+pub fn parse_limit_offset(tail: str, default_lim: i64) -> ParsedWhere {
+    let mut lim: i64 = default_lim
+    let mut off: i64 = 0
+    let mut cur: str = str_trim(tail)
+    let mut guard: i64 = 0
+    while str_len(cur) > 0 && guard < 4 {
+        if str_starts_with(cur, "LIMIT ") {
+            let r: str = str_trim(str_slice(cur, 6, str_len(cur)))
+            let sp: i64 = next_space(r, 0)
+            if sp >= 0 {
+                lim = parse_i64(str_slice(r, 0, sp))
+                cur = str_trim(str_slice(r, sp + 1, str_len(r)))
+            } else {
+                lim = parse_i64(r)
+                cur = ""
+            }
+        } else {
+            if str_starts_with(cur, "OFFSET ") {
+                let r: str = str_trim(str_slice(cur, 7, str_len(cur)))
+                let sp: i64 = next_space(r, 0)
+                if sp >= 0 {
+                    off = parse_i64(str_slice(r, 0, sp))
+                    cur = str_trim(str_slice(r, sp + 1, str_len(r)))
+                } else {
+                    off = parse_i64(r)
+                    cur = ""
+                }
+            } else {
+                cur = ""
+            }
+        }
+        guard = guard + 1
+    }
+    return ParsedWhere { field: "", op: "=", val: "", limit: lim, offset: off }
+}
+
+pub fn parse_select_clause(clause: str) -> ParsedWhere {
+    let c: str = str_trim(clause)
+    if str_len(c) == 0 {
+        return ParsedWhere { field: "", op: "=", val: "", limit: 100, offset: 0 }
+    }
+    if !str_starts_with(c, "WHERE ") {
+        return parse_limit_offset(c, 100)
+    }
+    let w: str = str_trim(str_slice(c, 6, str_len(c)))
+    let sp1: i64 = next_space(w, 0)
+    if sp1 < 0 {
+        return ParsedWhere { field: "", op: "=", val: "", limit: 100, offset: 0 }
+    }
+    let field: str = str_slice(w, 0, sp1)
+    let r1: str = str_trim(str_slice(w, sp1 + 1, str_len(w)))
+    let sp2: i64 = next_space(r1, 0)
+    if sp2 < 0 {
+        return ParsedWhere { field: "", op: "=", val: "", limit: 100, offset: 0 }
+    }
+    let op: str = str_slice(r1, 0, sp2)
+    let r2: str = str_trim(str_slice(r1, sp2 + 1, str_len(r1)))
+    let sp3: i64 = next_space(r2, 0)
+    let mut val: str = r2
+    let mut tail: str = ""
+    if sp3 >= 0 {
+        val = str_slice(r2, 0, sp3)
+        tail = str_trim(str_slice(r2, sp3 + 1, str_len(r2)))
+    }
+    let lo: ParsedWhere = parse_limit_offset(tail, 100)
+    return ParsedWhere { field: field, op: op, val: val, limit: lo.limit, offset: lo.offset }
+}
+
 pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResult
     uses [FS.Read, FS.Write, Clock]
 {
@@ -67,12 +148,26 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
         j = str_concat(j, i64_to_str(st.wal_frames))
         j = str_concat(j, ",\"tables\":")
         j = str_concat(j, i64_to_str(st.tables_count))
+        j = str_concat(j, ",\"indexes\":")
+        j = str_concat(j, i64_to_str(st.indexes_count))
+        j = str_concat(j, ",\"index_hits\":")
+        j = str_concat(j, i64_to_str(st.index_hits))
         j = str_concat(j, ",\"vectors\":")
         j = str_concat(j, i64_to_str(st.vectors_count))
         j = str_concat(j, ",\"merkle_root\":")
         j = str_concat(j, json_quote(st.merkle_root))
         j = str_concat(j, "}")
         return q_ok(db, j)
+    }
+
+    if str_eq(q, "INDEXES") {
+        let arr: str = strata_list_indexes_json(db, tenant)
+        return q_ok(db, str_concat(str_concat("{\"ok\":true,\"indexes\":", arr), "}"))
+    }
+
+    if str_eq(q, "EXPORT") {
+        let body: str = strata_export_json(db, tenant)
+        return q_ok(db, body)
     }
 
     if str_eq(q, "VERIFY") {
@@ -189,10 +284,27 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
 
     if str_eq(q, "SCAN") || str_starts_with(q, "SCAN ") {
         let mut prefix: str = ""
+        let mut lim: i64 = 100
+        let mut off: i64 = 0
         if str_len(q) > 5 {
-            prefix = str_trim(str_slice(q, 5, str_len(q)))
+            let rest: str = str_trim(str_slice(q, 5, str_len(q)))
+            if str_starts_with(rest, "LIMIT ") || str_starts_with(rest, "OFFSET ") {
+                let lo: ParsedWhere = parse_limit_offset(rest, 100)
+                lim = lo.limit
+                off = lo.offset
+            } else {
+                let sp: i64 = next_space(rest, 0)
+                if sp >= 0 {
+                    prefix = str_slice(rest, 0, sp)
+                    let lo: ParsedWhere = parse_limit_offset(str_slice(rest, sp + 1, str_len(rest)), 100)
+                    lim = lo.limit
+                    off = lo.offset
+                } else {
+                    prefix = rest
+                }
+            }
         }
-        let arr: str = strata_scan_json(db, tenant, prefix, 100)
+        let arr: str = strata_scan_paged_json(db, tenant, prefix, lim, off)
         return q_ok(db, str_concat(str_concat("{\"ok\":true,\"items\":", arr), "}"))
     }
 
@@ -257,6 +369,42 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
         }
     }
 
+    if str_starts_with(q, "CREATE INDEX ") {
+        let rest: str = str_trim(str_slice(q, 13, str_len(q)))
+        let sp: i64 = next_space(rest, 0)
+        if sp < 0 { return q_err(db, 400, "syntax: CREATE INDEX <table> <field>") }
+        let tbl: str = str_slice(rest, 0, sp)
+        let field: str = str_trim(str_slice(rest, sp + 1, str_len(rest)))
+        let wr: res[StrataDb, str] = strata_create_index(db, tenant, tbl, field)
+        match wr {
+            Ok(next_db) => {
+                let mut j: str = "{\"ok\":true,\"index\":"
+                j = str_concat(j, json_quote(idx_spec_name(tbl, field)))
+                j = str_concat(j, "}")
+                return q_ok(next_db, j)
+            }
+            Err(e) => return q_err(db, 400, e),
+        }
+    }
+
+    if str_starts_with(q, "DROP INDEX ") {
+        let rest: str = str_trim(str_slice(q, 11, str_len(q)))
+        let sp: i64 = next_space(rest, 0)
+        if sp < 0 { return q_err(db, 400, "syntax: DROP INDEX <table> <field>") }
+        let tbl: str = str_slice(rest, 0, sp)
+        let field: str = str_trim(str_slice(rest, sp + 1, str_len(rest)))
+        let wr: res[StrataDb, str] = strata_drop_index(db, tenant, tbl, field)
+        match wr {
+            Ok(next_db) => {
+                let mut j: str = "{\"ok\":true,\"dropped\":"
+                j = str_concat(j, json_quote(idx_spec_name(tbl, field)))
+                j = str_concat(j, "}")
+                return q_ok(next_db, j)
+            }
+            Err(e) => return q_err(db, 400, e),
+        }
+    }
+
     if str_starts_with(q, "INSERT INTO ") {
         let rest: str = str_trim(str_slice(q, 12, str_len(q)))
         let sp1: i64 = next_space(rest, 0)
@@ -299,6 +447,25 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
         }
     }
 
+    if str_starts_with(q, "COUNT FROM ") {
+        let rest: str = str_trim(str_slice(q, 11, str_len(q)))
+        let sp1: i64 = next_space(rest, 0)
+        let mut tbl: str = rest
+        let mut clause: str = ""
+        if sp1 >= 0 {
+            tbl = str_slice(rest, 0, sp1)
+            clause = str_trim(str_slice(rest, sp1 + 1, str_len(rest)))
+        }
+        let pw: ParsedWhere = parse_select_clause(clause)
+        let out: SelectOutcome = strata_table_select_op(db, tenant, tbl, pw.field, pw.op, pw.val, 0, 0)
+        let mut j: str = "{\"ok\":true,\"count\":"
+        j = str_concat(j, i64_to_str(out.count))
+        j = str_concat(j, ",\"used_index\":")
+        j = str_concat(j, json_encode_bool(out.used_index))
+        j = str_concat(j, "}")
+        return q_ok(out.db, j)
+    }
+
     if str_starts_with(q, "SELECT FROM ") {
         let rest: str = str_trim(str_slice(q, 12, str_len(q)))
         let sp1: i64 = next_space(rest, 0)
@@ -308,33 +475,16 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
             tbl = str_slice(rest, 0, sp1)
             clause = str_trim(str_slice(rest, sp1 + 1, str_len(rest)))
         }
-        let mut where_field: str = ""
-        let mut where_val: str = ""
-        let mut limit: i64 = 100
-        if str_starts_with(clause, "WHERE ") {
-            let w: str = str_trim(str_slice(clause, 6, str_len(clause)))
-            let eq_pos: i64 = find_char(w, "=", 0)
-            if eq_pos > 0 {
-                where_field = str_trim(str_slice(w, 0, eq_pos))
-                let after_eq: str = str_trim(str_slice(w, eq_pos + 1, str_len(w)))
-                let sp_lim: i64 = next_space(after_eq, 0)
-                if sp_lim >= 0 {
-                    where_val = str_slice(after_eq, 0, sp_lim)
-                    let lim_part: str = str_trim(str_slice(after_eq, sp_lim + 1, str_len(after_eq)))
-                    if str_starts_with(lim_part, "LIMIT ") {
-                        limit = parse_i64(str_slice(lim_part, 6, str_len(lim_part)))
-                    }
-                } else {
-                    where_val = after_eq
-                }
-            }
-        } else {
-            if str_starts_with(clause, "LIMIT ") {
-                limit = parse_i64(str_slice(clause, 6, str_len(clause)))
-            }
-        }
-        let rows: str = strata_table_select_json(db, tenant, tbl, where_field, where_val, limit)
-        return q_ok(db, str_concat(str_concat("{\"ok\":true,\"rows\":", rows), "}"))
+        let pw: ParsedWhere = parse_select_clause(clause)
+        let out: SelectOutcome = strata_table_select_op(db, tenant, tbl, pw.field, pw.op, pw.val, pw.limit, pw.offset)
+        let mut j: str = "{\"ok\":true,\"used_index\":"
+        j = str_concat(j, json_encode_bool(out.used_index))
+        j = str_concat(j, ",\"total\":")
+        j = str_concat(j, i64_to_str(out.count))
+        j = str_concat(j, ",\"rows\":")
+        j = str_concat(j, out.rows_json)
+        j = str_concat(j, "}")
+        return q_ok(out.db, j)
     }
 
     if str_starts_with(q, "VEC PUT ") {
