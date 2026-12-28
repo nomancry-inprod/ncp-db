@@ -4,6 +4,7 @@ import types
 import merkle
 import wal_codec
 import vector
+import crypto_at_rest
 
 // Strata Core Storage Engine (Phase 2):
 //   - Crash-safe append-only WAL (wal.strata) + BLAKE2b-256 Merkle chain
@@ -1609,4 +1610,54 @@ pub fn strata_import_json(db_in: StrataDb, tenant_override: str, bundle_json: st
     }
     db.wal_valid_len = db.wal_valid_len + blen
     return ImportResult { ok: true, db: db, imported: imported, err: "" }
+}
+
+// ============================================================================
+// Phase 4: Keyed BLAKE2b-256 & XChaCha20-Poly1305 AEAD Encryption-at-Rest
+// ============================================================================
+
+// Encrypts `plaintext` with XChaCha20-Poly1305 + Keyed BLAKE2b-256 MAC bound to
+// (tenant, key, seq) BEFORE writing to WAL/snapshot. On-disk storage sees only `ENC1|...`.
+pub fn strata_put_encrypted(
+    db: StrataDb,
+    key: secret[bytes[32]],
+    tenant: str,
+    entry_key: str,
+    plaintext: str,
+    ttl_ms: i64
+) -> res[StrataDb, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    let next_seq: i64 = db.seq + 1
+    let envelope: str = strata_aead_seal(key, next_seq, tenant, entry_key, db.dir, plaintext)
+    return strata_put(db, tenant, entry_key, envelope, ttl_ms)
+}
+
+// Reads and decrypts an entry, verifying Keyed BLAKE2b-256 MAC in constant time first.
+pub fn strata_get_decrypted(
+    db: StrataDb,
+    key: secret[bytes[32]],
+    tenant: str,
+    entry_key: str
+) -> res[opt[str], str]
+    uses [Clock]
+{
+    let raw_opt: opt[str] = strata_get(db, tenant, entry_key)
+    match raw_opt {
+        None => return Ok(None),
+        Some(stored) => {
+            let dec: res[str, str] = strata_aead_open(key, tenant, entry_key, stored)
+            match dec {
+                Ok(pt) => return Ok(Some(pt)),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    return Ok(None)
+}
+
+// Computes a Keyed BLAKE2b-256 authentication tag over the active Merkle root + seq.
+pub fn strata_keyed_root_tag(db: StrataDb, key: secret[bytes[32]]) -> str {
+    let mat: str = str_concat(str_concat("STR1ROOT|", i64_to_str(db.seq)), str_concat("|", strata_merkle_root_of(db)))
+    return strata_keyed_blake2b_tag(key, mat)
 }
