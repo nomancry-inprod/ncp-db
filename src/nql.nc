@@ -165,6 +165,37 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
         return q_ok(db, str_concat(str_concat("{\"ok\":true,\"indexes\":", arr), "}"))
     }
 
+    if str_eq(q, "GC TTL") {
+        let g: GcResult = strata_gc_ttl(db)
+        if str_len(g.err) > 0 {
+            return q_err(g.db, 500, g.err)
+        }
+        let j: str = str_concat(
+            str_concat("{\"ok\":true,\"evicted\":", i64_to_str(g.evicted)),
+            str_concat(",\"seq\":", str_concat(i64_to_str(g.db.seq), "}"))
+        )
+        return q_ok(g.db, j)
+    }
+
+    if str_starts_with(q, "REPLICATE FROM ") {
+        let since_seq: i64 = parse_i64(str_trim(str_slice(q, 15, str_len(q))))
+        let body: str = strata_replicate_since_json(db, since_seq)
+        return q_ok(db, body)
+    }
+
+    if str_starts_with(q, "IMPORT ") {
+        let bundle: str = str_trim(str_slice(q, 7, str_len(q)))
+        let imp: ImportResult = strata_import_json(db, tenant, bundle)
+        if !imp.ok {
+            return q_err(imp.db, 400, imp.err)
+        }
+        let j: str = str_concat(
+            str_concat("{\"ok\":true,\"imported\":", i64_to_str(imp.imported)),
+            str_concat(",\"seq\":", str_concat(i64_to_str(imp.db.seq), "}"))
+        )
+        return q_ok(imp.db, j)
+    }
+
     if str_eq(q, "EXPORT") {
         let body: str = strata_export_json(db, tenant)
         return q_ok(db, body)

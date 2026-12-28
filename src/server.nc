@@ -116,6 +116,42 @@ pub fn strata_http_dispatch_auth(db: StrataDb, raw_req: str, auth_token: str) ->
         return HttpDispatchResult { db: out.db, response: http_json_resp(out.res.status, out.res.body_json) }
     }
 
+    if str_eq(path, "/gc") && str_eq(method, "POST") {
+        let out: NqlExecResult = strata_exec_nql(db, tenant, "GC TTL")
+        return HttpDispatchResult { db: out.db, response: http_json_resp(out.res.status, out.res.body_json) }
+    }
+
+    if str_eq(path, "/import") && str_eq(method, "POST") {
+        let imp: ImportResult = strata_import_json(db, tenant, body)
+        if !imp.ok {
+            return HttpDispatchResult { db: imp.db, response: http_json_resp(400, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(imp.err)), "}")) }
+        }
+        let j: str = str_concat(str_concat("{\"ok\":true,\"imported\":", i64_to_str(imp.imported)), str_concat(",\"seq\":", str_concat(i64_to_str(imp.db.seq), "}")))
+        return HttpDispatchResult { db: imp.db, response: http_json_resp(200, j) }
+    }
+
+    if str_eq(path, "/replicate") && str_eq(method, "GET") {
+        let mut since_seq: i64 = 0
+        let qpos: i64 = find_char(raw_path, "?", 0)
+        if qpos >= 0 {
+            let qs: str = str_slice(raw_path, qpos + 1, str_len(raw_path))
+            if str_starts_with(qs, "since=") {
+                since_seq = parse_i64(str_slice(qs, 6, str_len(qs)))
+            }
+        }
+        let body_rep: str = strata_replicate_since_json(db, since_seq)
+        return HttpDispatchResult { db: db, response: http_json_resp(200, body_rep) }
+    }
+
+    if str_eq(path, "/replicate") && str_eq(method, "POST") {
+        let ap: ApplyWalResult = strata_apply_wal_chunk(db, body)
+        if !ap.ok {
+            return HttpDispatchResult { db: ap.db, response: http_json_resp(409, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(ap.err)), "}")) }
+        }
+        let j: str = str_concat(str_concat("{\"ok\":true,\"applied\":", i64_to_str(ap.applied)), str_concat(",\"seq\":", str_concat(i64_to_str(ap.db.seq), "}")))
+        return HttpDispatchResult { db: ap.db, response: http_json_resp(200, j) }
+    }
+
     if str_eq(path, "/export") && str_eq(method, "GET") {
         let out: NqlExecResult = strata_exec_nql(db, tenant, "EXPORT")
         return HttpDispatchResult { db: out.db, response: http_json_resp(out.res.status, out.res.body_json) }

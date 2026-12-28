@@ -1316,3 +1316,297 @@ pub fn strata_batch_put_bench(db_in: StrataDb, tenant: str, count: i64) -> res[S
     db.wal_valid_len = db.wal_valid_len + total_len
     return Ok(db)
 }
+
+// ============================================================================
+// Phase 3: Incremental WAL Replication, Verified Apply, TTL GC & Backup Import
+// ============================================================================
+
+pub struct GcResult {
+    db: StrataDb,
+    evicted: i64,
+    err: str,
+}
+
+pub struct ApplyWalResult {
+    ok: bool,
+    db: StrataDb,
+    applied: i64,
+    err: str,
+}
+
+pub struct ImportResult {
+    ok: bool,
+    db: StrataDb,
+    imported: i64,
+    err: str,
+}
+
+pub fn strata_export_seal(tenant: str, seq: i64, merkle_root: str, items_json: str) -> str {
+    let mut payload: str = "STR1EXP|"
+    payload = str_concat(payload, tenant)
+    payload = str_concat(payload, "|")
+    payload = str_concat(payload, i64_to_str(seq))
+    payload = str_concat(payload, "|")
+    payload = str_concat(payload, merkle_root)
+    payload = str_concat(payload, "|")
+    payload = str_concat(payload, items_json)
+    return strata_blake2b_hex(payload)
+}
+
+pub fn strata_replicate_since_json(db: StrataDb, since_seq: i64) -> str
+    uses [FS.Read]
+{
+    let mut out_raw: str = ""
+    let mut count: i64 = 0
+    let mut last_seq: i64 = db.base_seq
+    if fs_exists(db.wal_path) {
+        let wraw: res[str, str] = fs_read(db.wal_path)
+        match wraw {
+            Ok(wbuf) => {
+                let wlen: i64 = str_len(wbuf)
+                let mut pos: i64 = 0
+                let mut ok_loop: bool = true
+                while pos < wlen && ok_loop {
+                    let dec: WalDecodeResult = wal_decode_frame(wbuf, pos)
+                    if !dec.ok {
+                        ok_loop = false
+                    } else {
+                        let f: WalFrame = dec.frame
+                        if f.seq > since_seq {
+                            let chunk: str = str_slice(wbuf, pos, f.end_pos)
+                            out_raw = str_concat(out_raw, chunk)
+                            count = count + 1
+                        }
+                        last_seq = f.seq
+                        pos = f.end_pos
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    let root: str = strata_merkle_root_of(db)
+    let mut j: str = "{\"ok\":true,\"since_seq\":"
+    j = str_concat(j, i64_to_str(since_seq))
+    j = str_concat(j, ",\"next_seq\":")
+    j = str_concat(j, i64_to_str(last_seq))
+    j = str_concat(j, ",\"frame_count\":")
+    j = str_concat(j, i64_to_str(count))
+    j = str_concat(j, ",\"merkle_root\":")
+    j = str_concat(j, json_quote(root))
+    j = str_concat(j, ",\"frames_raw\":")
+    j = str_concat(j, json_quote(out_raw))
+    j = str_concat(j, "}")
+    return j
+}
+
+pub fn strata_replicate_raw_since(db: StrataDb, since_seq: i64) -> str
+    uses [FS.Read]
+{
+    let mut out_raw: str = ""
+    if fs_exists(db.wal_path) {
+        let wraw: res[str, str] = fs_read(db.wal_path)
+        match wraw {
+            Ok(wbuf) => {
+                let wlen: i64 = str_len(wbuf)
+                let mut pos: i64 = 0
+                let mut ok_loop: bool = true
+                while pos < wlen && ok_loop {
+                    let dec: WalDecodeResult = wal_decode_frame(wbuf, pos)
+                    if !dec.ok {
+                        ok_loop = false
+                    } else {
+                        let f: WalFrame = dec.frame
+                        if f.seq > since_seq {
+                            out_raw = str_concat(out_raw, str_slice(wbuf, pos, f.end_pos))
+                        }
+                        pos = f.end_pos
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    return out_raw
+}
+
+// Verifies every incoming replication frame's BLAKE2b-256 leaf digest, monotonic
+// sequence, and prev_hex chain BEFORE appending atomically to disk.
+pub fn strata_apply_wal_chunk(db_in: StrataDb, wal_chunk: str) -> ApplyWalResult
+    uses [FS.Read, FS.Write]
+{
+    let mut db: StrataDb = db_in
+    let clen: i64 = str_len(wal_chunk)
+    if clen == 0 {
+        return ApplyWalResult { ok: true, db: db, applied: 0, err: "" }
+    }
+
+    let rep: res[StrataDb, str] = repair_torn_tail_if_needed(db)
+    match rep {
+        Ok(clean_db) => { db = clean_db }
+        Err(e) => return ApplyWalResult { ok: false, db: db, applied: 0, err: e },
+    }
+
+    let mut pos: i64 = 0
+    let mut cur_seq: i64 = db.seq
+    let mut cur_prev: str = db.last_leaf
+    let mut verified_count: i64 = 0
+    while pos < clen {
+        let dec: WalDecodeResult = wal_decode_frame(wal_chunk, pos)
+        if !dec.ok {
+            return ApplyWalResult { ok: false, db: db, applied: 0, err: "invalid or tampered replication frame" }
+        }
+        let f: WalFrame = dec.frame
+        if f.seq != cur_seq + 1 {
+            return ApplyWalResult { ok: false, db: db, applied: 0, err: "replication sequence mismatch" }
+        }
+        if !ct_eq(f.prev_hex, cur_prev) {
+            return ApplyWalResult { ok: false, db: db, applied: 0, err: "replication hash-chain mismatch" }
+        }
+        cur_seq = f.seq
+        cur_prev = f.leaf_hex
+        verified_count = verified_count + 1
+        pos = f.end_pos
+    }
+
+    let wr: res[i64, str] = fs_append(db.wal_path, wal_chunk)
+    match wr {
+        Ok(_) => {}
+        Err(e) => return ApplyWalResult { ok: false, db: db, applied: 0, err: str_concat("WAL append failed: ", e) },
+    }
+
+    let mut ap_pos: i64 = 0
+    while ap_pos < clen {
+        let dec: WalDecodeResult = wal_decode_frame(wal_chunk, ap_pos)
+        if dec.ok {
+            db = apply_frame_in_mem(db, dec.frame)
+            ap_pos = dec.frame.end_pos
+        } else {
+            ap_pos = clen
+        }
+    }
+    db.wal_valid_len = db.wal_valid_len + clen
+    return ApplyWalResult { ok: true, db: db, applied: verified_count, err: "" }
+}
+
+// Actively sweeps expired TTL keys and writes durable DEL tombstones in ONE fsync.
+pub fn strata_gc_ttl(db_in: StrataDb) -> GcResult
+    uses [FS.Read, FS.Write, Clock]
+{
+    let mut db: StrataDb = db_in
+    let now_ms: i64 = clock_now_ms()
+    let total: i64 = nl_count(db.keys_nl)
+    let mut cur_seq: i64 = db.seq
+    let mut cur_prev: str = db.last_leaf
+    let mut batch_buf: str = ""
+    let mut evicted: i64 = 0
+    let mut i: i64 = 0
+    while i < total {
+        let fk: str = nl_at(db.keys_nl, i)
+        let exp_ms: i64 = db.expiries.get(fk).unwrap_or(0)
+        if exp_ms > 0 && now_ms >= exp_ms {
+            let tenant: str = split_tenant_from_full_key(fk)
+            let local_key: str = split_local_from_full_key(fk)
+            cur_seq = cur_seq + 1
+            let frame_str: str = wal_encode_frame(cur_seq, now_ms, "DEL", tenant, local_key, "", 0, cur_prev)
+            let dec: WalDecodeResult = wal_decode_frame(frame_str, 0)
+            if dec.ok {
+                cur_prev = dec.frame.leaf_hex
+                batch_buf = str_concat(batch_buf, frame_str)
+                evicted = evicted + 1
+            }
+        }
+        i = i + 1
+    }
+    if evicted == 0 {
+        return GcResult { db: db, evicted: 0, err: "" }
+    }
+    let wr: res[i64, str] = fs_append(db.wal_path, batch_buf)
+    match wr {
+        Ok(_) => {}
+        Err(e) => return GcResult { db: db, evicted: 0, err: str_concat("GC WAL append failed: ", e) },
+    }
+    let blen: i64 = str_len(batch_buf)
+    let mut pos: i64 = 0
+    while pos < blen {
+        let dec: WalDecodeResult = wal_decode_frame(batch_buf, pos)
+        if dec.ok {
+            db = apply_frame_in_mem(db, dec.frame)
+            pos = dec.frame.end_pos
+        } else {
+            pos = blen
+        }
+    }
+    db.wal_valid_len = db.wal_valid_len + blen
+    return GcResult { db: db, evicted: evicted, err: "" }
+}
+
+// Restores KV entries from a JSON backup produced by `EXPORT` in a single atomic batch WAL write.
+pub fn strata_import_json(db_in: StrataDb, tenant_override: str, bundle_json: str) -> ImportResult
+    uses [FS.Read, FS.Write, Clock]
+{
+    let mut db: StrataDb = db_in
+    if !json_is_valid(bundle_json) {
+        return ImportResult { ok: false, db: db, imported: 0, err: "invalid JSON backup bundle" }
+    }
+    let tenant: str = str_trim(tenant_override)
+    let mut target_tenant: str = tenant
+    if str_len(target_tenant) == 0 {
+        target_tenant = json_get_str(bundle_json, "tenant").unwrap_or("default")
+    }
+    let entries_raw: str = json_get(bundle_json, "entries").unwrap_or("[]")
+    let n: i64 = json_array_len(entries_raw).unwrap_or(0)
+    if n <= 0 {
+        return ImportResult { ok: true, db: db, imported: 0, err: "" }
+    }
+    let rep: res[StrataDb, str] = repair_torn_tail_if_needed(db)
+    match rep {
+        Ok(clean_db) => { db = clean_db }
+        Err(e) => return ImportResult { ok: false, db: db, imported: 0, err: e },
+    }
+    let now_ms: i64 = clock_now_ms()
+    let mut cur_seq: i64 = db.seq
+    let mut cur_prev: str = db.last_leaf
+    let mut batch_buf: str = ""
+    let mut imported: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let item_json: str = json_array_at(entries_raw, i).unwrap_or("")
+        if str_len(item_json) > 0 {
+            let k: str = json_get_str(item_json, "key").unwrap_or("")
+            let v: str = json_get_str(item_json, "value").unwrap_or("")
+            if str_len(k) > 0 {
+                cur_seq = cur_seq + 1
+                let frame_str: str = wal_encode_frame(cur_seq, now_ms, "PUT", target_tenant, k, v, 0, cur_prev)
+                let dec: WalDecodeResult = wal_decode_frame(frame_str, 0)
+                if dec.ok {
+                    cur_prev = dec.frame.leaf_hex
+                    batch_buf = str_concat(batch_buf, frame_str)
+                    imported = imported + 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    if imported == 0 {
+        return ImportResult { ok: true, db: db, imported: 0, err: "" }
+    }
+    let wr: res[i64, str] = fs_append(db.wal_path, batch_buf)
+    match wr {
+        Ok(_) => {}
+        Err(e) => return ImportResult { ok: false, db: db, imported: 0, err: str_concat("import WAL append failed: ", e) },
+    }
+    let blen: i64 = str_len(batch_buf)
+    let mut pos: i64 = 0
+    while pos < blen {
+        let dec: WalDecodeResult = wal_decode_frame(batch_buf, pos)
+        if dec.ok {
+            db = apply_frame_in_mem(db, dec.frame)
+            pos = dec.frame.end_pos
+        } else {
+            pos = blen
+        }
+    }
+    db.wal_valid_len = db.wal_valid_len + blen
+    return ImportResult { ok: true, db: db, imported: imported, err: "" }
+}

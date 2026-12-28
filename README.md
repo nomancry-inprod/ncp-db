@@ -59,18 +59,22 @@ db = strata_tx_commit(db, tx2).unwrap_or(db)
 | **Tables & Indexes** | `CREATE TABLE <name>`, `CREATE INDEX <table> <field>`, `DROP INDEX <table> <field>`, `INDEXES`, `INSERT INTO <table> ID <id> VALUE <json>`, `SELECT FROM <table> [WHERE <field> (=\|!=\|>\|<\|>=\|<=) <val>] [LIMIT <n>] [OFFSET <m>]`, `COUNT FROM <table> [WHERE ...]`, `DELETE FROM <table> ID <id>` |
 | **Vectors** | `VEC PUT <id> <v1,v2,...> [META <json>]`, `VEC SEARCH <v1,v2,...> TOP <k>` |
 | **Time-Travel** | `AS OF <seq> GET <key>`, `HISTORY <key>` |
-| **Integrity & Ops** | `VERIFY`, `PROOF <seq>`, `EXPORT`, `COMPACT`, `STATS` |
+| **Integrity & Ops** | `VERIFY`, `PROOF <seq>`, `REPLICATE FROM <seq>`, `EXPORT`, `IMPORT <json>`, `GC TTL`, `COMPACT`, `STATS` |
 
 ## HTTP/1.1 API (`strata serve`)
 
 | Method & Route | Description |
 | :--- | :--- |
-| `GET /health` | Liveness check (`{"ok":true,"engine":"strata","version":"0.2.0"}`) — always public |
+| `GET /health` | Liveness check (`{"ok":true,"engine":"strata","version":"0.3.0"}`) — always public |
 | `GET /stats` | Live key, table, vector, WAL frame counts & Merkle root |
 | `GET /verify` | Full on-disk BLAKE2b-256 WAL hash-chain verification |
 | `POST /query` | Execute any StrataQL statement in request body (supports `?tenant=<id>`) |
 | `GET` / `PUT` / `DELETE /kv/<key>` | Direct tenant-scoped KV operations (`..` traversal rejected with `400`) |
+| `GET /replicate?since=<seq>` | Incremental verified WAL replication delta feed |
+| `POST /replicate` | Verify BLAKE2b hash chain & apply incoming WAL frames atomically (`409` on tamper/mismatch) |
+| `POST /gc` | Active TTL expiration sweep with durable `DEL` tombstones |
 | `GET /export` | Deterministic JSON backup export (supports `?tenant=<id>`, `Bearer` auth) |
+| `POST /import` | Restore KV entries from an `EXPORT` JSON bundle in a single atomic batch WAL write |
 | `POST /compact` | Atomically write `snapshot.strata` and reset `wal.strata` |
 
 ## Architecture & Module Map
@@ -88,11 +92,11 @@ db = strata_tx_commit(db, tx2).unwrap_or(db)
 
 ## Performance (Linux x86_64, Release Native Binary)
 
-| Workload | Before (v0.1.0) | After (v0.2.0) | Speedup |
+| Workload | Before (v0.1.0) | After (v0.3.0) | Speedup |
 | :--- | ---: | ---: | ---: |
 | 500 durable BLAKE2b WAL writes (`--batch` group-commit) | 27,667 ms | **98 ms** | **282x** |
 | 500 in-memory key lookups | < 1 ms | **0 ms** | — |
-| Native binary size | 598 KB | **648 KB** | — |
+| Native binary size | 598 KB | **697 KB** | — |
 
 ## License
 
