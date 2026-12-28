@@ -4,11 +4,12 @@ import types
 import merkle
 import wal_codec
 import vector
+import crypto_at_rest
 import engine
 import nql
 import server
 
-// Strata v0.3.0 — Zero-Panic, Capability-Bounded, Linear-Transaction Multi-Model DB in Pure NC.
+// Strata v0.4.0 — Zero-Panic, Capability-Bounded, Linear-Transaction Multi-Model DB in Pure NC.
 //
 // CLI Usage:
 //   strata init    --dir <path>
@@ -21,7 +22,7 @@ import server
 //   strata serve   --dir <path> [--port 7432] [--max-reqs 0] [--auth-token <tok>]
 
 pub fn print_usage() uses [IO] {
-    print("Strata v0.3.0 — Multi-Model Verifiable Database Engine (Pure NC)")
+    print("Strata v0.4.0 — Multi-Model Verifiable Database Engine (Pure NC)")
     print("Commands:")
     print("  init    --dir <path>                       Initialize a Strata data directory")
     print("  exec    --dir <path> --q \"<StrataQL>\"      Execute a StrataQL query")
@@ -559,4 +560,66 @@ pub fn test_backup_export_import_and_ttl_gc()
     let g: GcResult = strata_gc_ttl(dst)
     assert(str_len(g.err) == 0)
     assert(g.evicted == 0)
+}
+
+pub fn test_aead_encrypt_at_rest_and_context_binding()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/strata_test_aead_", i64_to_str(clock_now_ns()))
+    let mut db: StrataDb = strata_open(dir).unwrap_or(strata_empty_db(dir))
+
+    let good_key: secret[bytes[32]] = strata_derive_key(secret("nomancry-master-passphrase"), dir)
+    let wrong_key: secret[bytes[32]] = strata_derive_key(secret("attacker-wrong-passphrase"), dir)
+
+    // Store sensitive value encrypted-at-rest
+    db = strata_put_encrypted(db, good_key, "hospital", "patient:001", "{\"name\":\"Somchai\",\"secret\":\"rx-991\"}", 0).unwrap_or(db)
+
+    // Raw WAL on disk MUST NOT contain plaintext; must contain ENC1| envelope
+    let raw_wal: str = fs_read(db.wal_path).unwrap_or("")
+    assert(str_contains(raw_wal, "ENC1|"))
+    assert(!str_contains(raw_wal, "Somchai"))
+    assert(!str_contains(raw_wal, "rx-991"))
+
+    // Decrypt with correct key succeeds
+    let ok_pt: res[opt[str], str] = strata_get_decrypted(db, good_key, "hospital", "patient:001")
+    assert(ok_pt.is_ok())
+    let pt_val: str = ok_pt.unwrap_or(None).unwrap_or("")
+    assert(str_contains(pt_val, "Somchai"))
+    assert(str_contains(pt_val, "rx-991"))
+
+    // Decrypt with wrong key MUST fail authentication
+    let bad_pt: res[opt[str], str] = strata_get_decrypted(db, wrong_key, "hospital", "patient:001")
+    assert(bad_pt.is_err())
+
+    // Cross-key / cross-tenant ciphertext swap MUST fail Keyed BLAKE2b-256 context MAC
+    let stolen_env: str = strata_get(db, "hospital", "patient:001").unwrap_or("")
+    let swap_res: res[str, str] = strata_aead_open(good_key, "other_tenant", "patient:001", stolen_env)
+    assert(swap_res.is_err())
+
+    // Keyed BLAKE2b-256 root authentication tag differs across keys
+    let tag_good: str = strata_keyed_root_tag(db, good_key)
+    let tag_wrong: str = strata_keyed_root_tag(db, wrong_key)
+    assert(str_len(tag_good) == 64)
+    assert(!ct_eq(tag_good, tag_wrong))
+}
+
+pub fn test_aead_survives_compaction_and_reopen()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/strata_test_aead_cmp_", i64_to_str(clock_now_ns()))
+    let mut db: StrataDb = strata_open(dir).unwrap_or(strata_empty_db(dir))
+    let k: secret[bytes[32]] = strata_derive_key(secret("strata-compact-key"), dir)
+    db = strata_put_encrypted(db, k, "vault", "api_key", "sk_live_secret_value_42", 0).unwrap_or(db)
+    db = strata_compact(db).unwrap_or(db)
+
+    // Raw snapshot on disk must still be encrypted
+    let raw_snap: str = fs_read(db.snap_path).unwrap_or("")
+    assert(str_contains(raw_snap, "ENC1|"))
+    assert(!str_contains(raw_snap, "sk_live_secret_value_42"))
+
+    // Reopen cold and decrypt cleanly
+    let db2: StrataDb = strata_open(dir).unwrap_or(strata_empty_db(dir))
+    let got: res[opt[str], str] = strata_get_decrypted(db2, k, "vault", "api_key")
+    assert(got.is_ok())
+    assert(str_eq(got.unwrap_or(None).unwrap_or(""), "sk_live_secret_value_42"))
 }

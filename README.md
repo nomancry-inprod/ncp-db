@@ -65,7 +65,7 @@ db = strata_tx_commit(db, tx2).unwrap_or(db)
 
 | Method & Route | Description |
 | :--- | :--- |
-| `GET /health` | Liveness check (`{"ok":true,"engine":"strata","version":"0.3.0"}`) — always public |
+| `GET /health` | Liveness check (`{"ok":true,"engine":"strata","version":"0.4.0"}`) — always public |
 | `GET /stats` | Live key, table, vector, WAL frame counts & Merkle root |
 | `GET /verify` | Full on-disk BLAKE2b-256 WAL hash-chain verification |
 | `POST /query` | Execute any StrataQL statement in request body (supports `?tenant=<id>`) |
@@ -83,6 +83,7 @@ db = strata_tx_commit(db, tx2).unwrap_or(db)
 | :--- | :--- | :--- |
 | `src/types.nc` | `[]` (Pure) | `linear struct TxLease`, `StrataDb`, WAL/Stats/Query structs |
 | `src/merkle.nc` | `[]` (Pure) | BLAKE2b-256 Merkle tree, inclusion proofs, constant-time `ct_eq` verification |
+| `src/crypto_at_rest.nc` | `[]` (Pure) | `crypto_kdf`, XChaCha20-Poly1305 AEAD (`crypto_aead_encrypt`/`decrypt`), Keyed BLAKE2b-256 Encrypt-then-MAC (`ENC1\|...`) bound to `(tenant, key)` |
 | `src/wal_codec.nc` | `[]` (Pure) | Length-prefixed binary-safe WAL & snapshot encoder/decoder |
 | `src/vector.nc` | `[]` (Pure) | Deterministic Newton-Raphson `sqrt`, cosine similarity, exact Top-K search |
 | `src/engine.nc` | `[FS.Read, FS.Write, Clock]` | Crash-safe WAL, torn-tail repair, MVCC time-travel, tables, vectors, linear TX, atomic compaction |
