@@ -389,6 +389,14 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
         return q_ok(db, j)
     }
 
+    if str_starts_with(q, "DROP TABLE ") {
+        let tbl: str = str_trim(str_slice(q, 11, str_len(q)))
+        let wr: res[StrataDb, str] = strata_drop_table(db, tenant, tbl)
+        match wr {
+            Ok(next_db) => return q_ok(next_db, str_concat(str_concat("{\"ok\":true,\"dropped\":", json_quote(tbl)), "}")),
+            Err(e) => return q_err(db, 400, e),
+        }
+    }
     if str_starts_with(q, "CREATE TABLE ") {
         let tbl: str = str_trim(str_slice(q, 13, str_len(q)))
         let wr: res[StrataDb, str] = strata_create_table(db, tenant, tbl)

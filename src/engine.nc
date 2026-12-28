@@ -301,6 +301,48 @@ pub fn apply_frame_in_mem(db_in: StrataDb, frame: WalFrame) -> StrataDb {
             db = rebuild_index_for_field(db, frame.tenant, tbl, field)
         }
     }
+    if str_eq(frame.op, "TDROP") {
+        db.tables_nl = nl_remove(db.tables_nl, full_key)
+        let row_prefix: str = strata_scoped_key(frame.tenant, str_concat(str_concat("tbl:", frame.key), ":"))
+        let total_k: i64 = nl_count(db.keys_nl)
+        let mut kept_keys: str = ""
+        let mut ki: i64 = 0
+        while ki < total_k {
+            let fk: str = nl_at(db.keys_nl, ki)
+            if str_starts_with(fk, row_prefix) {
+                let old_opt: opt[str] = db.entries.get(fk)
+                match old_opt {
+                    Some(old_val) => {
+                        db = sec_index_remove_row(db, frame.tenant, fk, old_val)
+                    }
+                    None => {}
+                }
+                let mut m: map[str, str] = db.entries
+                let _rm: opt[str] = m.remove(fk)
+                db.entries = m
+                let mut ex: map[str, i64] = db.expiries
+                let _rm_ex: opt[i64] = ex.remove(fk)
+                db.expiries = ex
+            } else {
+                kept_keys = nl_append(kept_keys, fk)
+            }
+            ki = ki + 1
+        }
+        db.keys_nl = kept_keys
+        let idx_prefix: str = strata_scoped_key(frame.tenant, str_concat(frame.key, "."))
+        let total_i: i64 = nl_count(db.indexes_nl)
+        let mut kept_idx: str = ""
+        let mut ii: i64 = 0
+        while ii < total_i {
+            let spec: str = nl_at(db.indexes_nl, ii)
+            if !str_starts_with(spec, idx_prefix) {
+                kept_idx = nl_append(kept_idx, spec)
+            }
+            ii = ii + 1
+        }
+        db.indexes_nl = kept_idx
+        return db
+    }
     if str_eq(frame.op, "IDROP") {
         db.indexes_nl = nl_remove(db.indexes_nl, full_key)
     }
@@ -1660,4 +1702,79 @@ pub fn strata_get_decrypted(
 pub fn strata_keyed_root_tag(db: StrataDb, key: secret[bytes[32]]) -> str {
     let mat: str = str_concat(str_concat("STR1ROOT|", i64_to_str(db.seq)), str_concat("|", strata_merkle_root_of(db)))
     return strata_keyed_blake2b_tag(key, mat)
+}
+
+pub fn strata_table_exists(db: StrataDb, tenant: str, table: str) -> bool {
+    return nl_contains(db.tables_nl, strata_scoped_key(tenant, table))
+}
+
+pub fn strata_drop_table(db: StrataDb, tenant: str, table: str) -> res[StrataDb, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    if !is_safe_ident(table) {
+        return Err("invalid table name")
+    }
+    let full_tbl: str = strata_scoped_key(tenant, table)
+    if !nl_contains(db.tables_nl, full_tbl) {
+        return Err(str_concat("table does not exist: ", table))
+    }
+    return append_op(db, "TDROP", tenant, table, "", 0)
+}
+
+pub fn strata_update_doc(db: StrataDb, tenant: str, table: str, id: str, new_doc_json: str) -> res[StrataDb, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    if !is_safe_ident(table) || !is_safe_ident(id) {
+        return Err("invalid table or row id")
+    }
+    if !json_is_valid(new_doc_json) {
+        return Err("updated row value must be valid JSON")
+    }
+    if !nl_contains(db.tables_nl, strata_scoped_key(tenant, table)) {
+        return Err(str_concat("table does not exist: ", table))
+    }
+    return strata_put(db, tenant, table_row_key(table, id), new_doc_json, 0)
+}
+
+pub fn strata_table_matching_ids(
+    db: StrataDb,
+    tenant: str,
+    table: str,
+    where_field: str,
+    where_op: str,
+    where_val: str
+) -> vec[str]
+    uses [Clock]
+{
+    let mut ids: vec[str] = vec[str]()
+    let now_ms: i64 = clock_now_ms()
+    if str_len(where_field) > 0 && str_eq(where_op, "=") && (str_eq(where_field, "id") || str_eq(where_field, "ID")) {
+        let rk: str = table_row_key(table, where_val)
+        let got: opt[str] = strata_get(db, tenant, rk)
+        match got {
+            Some(_doc) => {
+                ids.push(where_val)
+            }
+            None => {}
+        }
+        return ids
+    }
+    let row_prefix: str = strata_scoped_key(tenant, str_concat(str_concat("tbl:", table), ":"))
+    let plen: i64 = str_len(row_prefix)
+    let total: i64 = nl_count(db.keys_nl)
+    let mut i: i64 = 0
+    while i < total {
+        let fk: str = nl_at(db.keys_nl, i)
+        if str_starts_with(fk, row_prefix) {
+            let exp_ms: i64 = db.expiries.get(fk).unwrap_or(0)
+            if exp_ms == 0 || now_ms < exp_ms {
+                let doc: str = db.entries.get(fk).unwrap_or("")
+                if doc_matches_where(doc, where_field, where_op, where_val) {
+                    ids.push(str_slice(fk, plen, str_len(fk)))
+                }
+            }
+        }
+        i = i + 1
+    }
+    return ids
 }
