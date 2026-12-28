@@ -5,8 +5,8 @@ import merkle
 import engine
 import nql
 
-// Strata Live HTTP/1.1 TCP Server.
-// Zero external dependencies; validates paths and dispatches directly into StrataDb.
+// Strata Live HTTP/1.1 TCP Server (Phase 2).
+// Zero external dependencies; supports optional constant-time Bearer Auth (`ct_eq`).
 
 pub struct HttpDispatchResult {
     db: StrataDb,
@@ -62,7 +62,19 @@ pub fn extract_tenant_param(path: str) -> str {
     return "default"
 }
 
-pub fn strata_http_dispatch(db: StrataDb, raw_req: str) -> HttpDispatchResult
+pub fn check_bearer_auth(raw_req: str, expected_token: str) -> bool {
+    if str_len(expected_token) == 0 {
+        return true
+    }
+    let auth_hdr: str = http_parse_header(raw_req, "Authorization").unwrap_or("")
+    if !str_starts_with(auth_hdr, "Bearer ") {
+        return false
+    }
+    let provided: str = str_trim(str_slice(auth_hdr, 7, str_len(auth_hdr)))
+    return ct_eq(provided, expected_token)
+}
+
+pub fn strata_http_dispatch_auth(db: StrataDb, raw_req: str, auth_token: str) -> HttpDispatchResult
     uses [FS.Read, FS.Write, Clock]
 {
     let method: str = http_parse_method(raw_req)
@@ -83,7 +95,14 @@ pub fn strata_http_dispatch(db: StrataDb, raw_req: str) -> HttpDispatchResult
         }
         return HttpDispatchResult {
             db: db,
-            response: http_json_resp(200, "{\"ok\":true,\"engine\":\"strata\",\"version\":\"0.1.0\"}"),
+            response: http_json_resp(200, "{\"ok\":true,\"engine\":\"strata\",\"version\":\"0.2.0\"}"),
+        }
+    }
+
+    if !check_bearer_auth(raw_req, auth_token) {
+        return HttpDispatchResult {
+            db: db,
+            response: http_json_resp(401, "{\"ok\":false,\"error\":\"unauthorized\"}"),
         }
     }
 
@@ -94,6 +113,11 @@ pub fn strata_http_dispatch(db: StrataDb, raw_req: str) -> HttpDispatchResult
 
     if str_eq(path, "/verify") && str_eq(method, "GET") {
         let out: NqlExecResult = strata_exec_nql(db, tenant, "VERIFY")
+        return HttpDispatchResult { db: out.db, response: http_json_resp(out.res.status, out.res.body_json) }
+    }
+
+    if str_eq(path, "/export") && str_eq(method, "GET") {
+        let out: NqlExecResult = strata_exec_nql(db, tenant, "EXPORT")
         return HttpDispatchResult { db: out.db, response: http_json_resp(out.res.status, out.res.body_json) }
     }
 
@@ -133,7 +157,13 @@ pub fn strata_http_dispatch(db: StrataDb, raw_req: str) -> HttpDispatchResult
     }
 }
 
-pub fn strata_serve(db_in: StrataDb, host: str, port: i64, max_reqs: i64, timeout_ms: i64) -> res[i64, str]
+pub fn strata_http_dispatch(db: StrataDb, raw_req: str) -> HttpDispatchResult
+    uses [FS.Read, FS.Write, Clock]
+{
+    return strata_http_dispatch_auth(db, raw_req, "")
+}
+
+pub fn strata_serve(db_in: StrataDb, host: str, port: i64, max_reqs: i64, timeout_ms: i64, auth_token: str) -> res[i64, str]
     uses [IO, FS.Read, FS.Write, Clock, Net.Listen]
 {
     let mut db: StrataDb = db_in
@@ -151,7 +181,7 @@ pub fn strata_serve(db_in: StrataDb, host: str, port: i64, max_reqs: i64, timeou
             let _rc: i64 = http_set_sock_timeouts(cli_fd, timeout_ms, timeout_ms)
             let raw_req: str = reactor_recv_nb(cli_fd, 65536)
             if str_len(raw_req) > 0 {
-                let disp: HttpDispatchResult = strata_http_dispatch(db, raw_req)
+                let disp: HttpDispatchResult = strata_http_dispatch_auth(db, raw_req, auth_token)
                 db = disp.db
                 let _wr: res[i64, str] = tcp_write_all_timeout(cli_fd, disp.response, timeout_ms)
                 served = served + 1

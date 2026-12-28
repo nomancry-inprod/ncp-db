@@ -8,30 +8,32 @@ import engine
 import nql
 import server
 
-// Strata — Zero-Panic, Capability-Bounded, Linear-Transaction Multi-Model DB in Pure NC.
+// Strata v0.2.0 — Zero-Panic, Capability-Bounded, Linear-Transaction Multi-Model DB in Pure NC.
 //
 // CLI Usage:
 //   strata init    --dir <path>
 //   strata exec    --dir <path> [--tenant <id>] --q "<StrataQL>"
 //   strata stats   --dir <path>
 //   strata verify  --dir <path>
+//   strata export  --dir <path> [--tenant <id>]
 //   strata compact --dir <path>
-//   strata bench   --dir <path> [--n 500]
-//   strata serve   --dir <path> [--port 7432] [--max-reqs 0]
+//   strata bench   --dir <path> [--n 500] [--batch]
+//   strata serve   --dir <path> [--port 7432] [--max-reqs 0] [--auth-token <tok>]
 
 pub fn print_usage() uses [IO] {
-    print("Strata v0.1.0 — Multi-Model Verifiable Database Engine (Pure NC)")
+    print("Strata v0.2.0 — Multi-Model Verifiable Database Engine (Pure NC)")
     print("Commands:")
     print("  init    --dir <path>                       Initialize a Strata data directory")
     print("  exec    --dir <path> --q \"<StrataQL>\"      Execute a StrataQL query")
-    print("  stats   --dir <path>                       Show live DB & Merkle statistics")
+    print("  stats   --dir <path>                       Show live DB, index & Merkle stats")
     print("  verify  --dir <path>                       Cryptographically verify WAL on disk")
+    print("  export  --dir <path> [--tenant <id>]       Export deterministic JSON backup")
     print("  compact --dir <path>                       Compact WAL into an atomic snapshot")
-    print("  bench   --dir <path> [--n 500]             Run durable WAL write + read benchmark")
+    print("  bench   --dir <path> [--n 500] [--batch]   Run durable WAL write + read benchmark")
     print("  serve   --dir <path> [--port 7432]         Start live HTTP/1.1 JSON API server")
 }
 
-pub fn run_bench(dir: str, count: i64) -> i64
+pub fn run_bench(dir: str, count: i64, use_batch: bool) -> i64
     uses [IO, FS.Read, FS.Write, Clock]
 {
     let opened: res[StrataDb, str] = strata_open(dir)
@@ -43,19 +45,30 @@ pub fn run_bench(dir: str, count: i64) -> i64
         Ok(db_in) => {
             let mut db: StrataDb = db_in
             let t0: i64 = clock_now_ms()
-            let mut i: i64 = 0
-            while i < count {
-                let k: str = str_concat("bench:k:", i64_to_str(i))
-                let v: str = str_concat("{\"i\":", str_concat(i64_to_str(i), ",\"engine\":\"strata\"}"))
-                let wr: res[StrataDb, str] = strata_put(db, "bench", k, v, 0)
-                match wr {
+            if use_batch {
+                let cr: res[StrataDb, str] = strata_batch_put_bench(db, "bench", count)
+                match cr {
                     Ok(next_db) => { db = next_db }
                     Err(e) => {
-                        print(str_concat("write failed: ", e))
+                        print(str_concat("batch write failed: ", e))
                         return 1
                     }
                 }
-                i = i + 1
+            } else {
+                let mut i: i64 = 0
+                while i < count {
+                    let k: str = str_concat("bench:k:", i64_to_str(i))
+                    let v: str = str_concat("{\"i\":", str_concat(i64_to_str(i), ",\"engine\":\"strata\"}"))
+                    let wr: res[StrataDb, str] = strata_put(db, "bench", k, v, 0)
+                    match wr {
+                        Ok(next_db) => { db = next_db }
+                        Err(e) => {
+                            print(str_concat("write failed: ", e))
+                            return 1
+                        }
+                    }
+                    i = i + 1
+                }
             }
             let t1: i64 = clock_now_ms()
             let mut hits: i64 = 0
@@ -71,8 +84,12 @@ pub fn run_bench(dir: str, count: i64) -> i64
             let w_ms: i64 = t1 - t0
             let r_ms: i64 = t2 - t1
             let vr: VerifyResult = strata_verify_on_disk(db)
+            let mut mode_str: str = "per_op"
+            if use_batch { mode_str = "group_commit" }
             let mut out: str = "{\"ok\":"
             out = str_concat(out, json_encode_bool(vr.ok))
+            out = str_concat(out, ",\"mode\":")
+            out = str_concat(out, json_quote(mode_str))
             out = str_concat(out, ",\"ops\":")
             out = str_concat(out, i64_to_str(count))
             out = str_concat(out, ",\"write_ms\":")
@@ -134,10 +151,11 @@ pub fn main() -> i64
         }
     }
 
-    if str_eq(cmd, "stats") || str_eq(cmd, "verify") || str_eq(cmd, "compact") {
+    if str_eq(cmd, "stats") || str_eq(cmd, "verify") || str_eq(cmd, "compact") || str_eq(cmd, "export") {
         let mut q: str = "STATS"
         if str_eq(cmd, "verify") { q = "VERIFY" }
         if str_eq(cmd, "compact") { q = "COMPACT" }
+        if str_eq(cmd, "export") { q = "EXPORT" }
         let opened: res[StrataDb, str] = strata_open(dir)
         match opened {
             Ok(db) => {
@@ -156,17 +174,19 @@ pub fn main() -> i64
     if str_eq(cmd, "bench") {
         let n_str: str = cli_flag("--n").unwrap_or("200")
         let n: i64 = parse_i64(n_str)
-        return run_bench(dir, n)
+        let use_batch: bool = cli_has_flag("--batch")
+        return run_bench(dir, n, use_batch)
     }
 
     if str_eq(cmd, "serve") {
         let host: str = cli_flag("--host").unwrap_or("127.0.0.1")
         let port: i64 = parse_i64(cli_flag("--port").unwrap_or("7432"))
         let max_reqs: i64 = parse_i64(cli_flag("--max-reqs").unwrap_or("0"))
+        let auth_token: str = cli_flag("--auth-token").unwrap_or("")
         let opened: res[StrataDb, str] = strata_open(dir)
         match opened {
             Ok(db) => {
-                let sr: res[i64, str] = strata_serve(db, host, port, max_reqs, 5000)
+                let sr: res[i64, str] = strata_serve(db, host, port, max_reqs, 5000, auth_token)
                 match sr {
                     Ok(_) => return 0,
                     Err(e) => {
@@ -214,7 +234,6 @@ pub fn test_wal_codec_roundtrip() {
     assert(str_eq(dec.frame.key, "k|1\nx"))
     assert(str_eq(dec.frame.value, "val|with\nnewlines"))
 
-    // Flip 1 character in payload -> BLAKE2b leaf verification must fail
     let bad: str = str_replace(raw, "newlines", "newlined")
     let dec_bad: WalDecodeResult = wal_decode_frame(bad, 0)
     assert(!dec_bad.ok)
@@ -243,7 +262,7 @@ pub fn test_linear_tx_and_mvcc_time_travel()
     let dir: str = str_concat("/tmp/strata_test_tx_", i64_to_str(clock_now_ns()))
     let mut db: StrataDb = strata_open(dir).unwrap_or(strata_empty_db(dir))
 
-    // Linear transaction commit
+    // Linear transaction atomic group-commit (single fsync)
     let tx0: TxLease = strata_tx_begin("org1")
     let tx1: TxLease = strata_tx_put(tx0, "balance", "100", 0)
     let tx2: TxLease = strata_tx_put(tx1, "status", "active", 0)
@@ -283,11 +302,11 @@ pub fn test_nql_tables_vectors_and_tenants()
     assert(r1.res.ok)
     db = r1.db
 
-    let r2: NqlExecResult = strata_exec_nql(db, "t1", "INSERT INTO users ID u1 VALUE {\"name\":\"Natt\",\"role\":\"admin\"}")
+    let r2: NqlExecResult = strata_exec_nql(db, "t1", "INSERT INTO users ID u1 VALUE {\"name\":\"Natt\",\"role\":\"admin\",\"score\":95}")
     assert(r2.res.ok)
     db = r2.db
 
-    let r3: NqlExecResult = strata_exec_nql(db, "t1", "INSERT INTO users ID u2 VALUE {\"name\":\"Ada\",\"role\":\"dev\"}")
+    let r3: NqlExecResult = strata_exec_nql(db, "t1", "INSERT INTO users ID u2 VALUE {\"name\":\"Ada\",\"role\":\"dev\",\"score\":80}")
     assert(r3.res.ok)
     db = r3.db
 
@@ -297,12 +316,10 @@ pub fn test_nql_tables_vectors_and_tenants()
     assert(!str_contains(sel.res.body_json, "\"Ada\""))
     db = sel.db
 
-    // Tenant isolation: t2 cannot see t1's table rows
     let sel_t2: NqlExecResult = strata_exec_nql(db, "t2", "SELECT FROM users")
     assert(str_contains(sel_t2.res.body_json, "\"rows\":[]"))
     db = sel_t2.db
 
-    // Vector upsert + search via StrataQL
     let v1: NqlExecResult = strata_exec_nql(db, "t1", "VEC PUT e1 1.0,0.0,0.0 META {\"label\":\"kernel\"}")
     assert(v1.res.ok)
     db = v1.db
@@ -315,6 +332,83 @@ pub fn test_nql_tables_vectors_and_tenants()
     assert(str_contains(vs.res.body_json, "\"id\":\"e1\""))
 }
 
+pub fn test_secondary_indexes_and_compaction_reload()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/strata_test_idx_", i64_to_str(clock_now_ns()))
+    let mut db: StrataDb = strata_open(dir).unwrap_or(strata_empty_db(dir))
+
+    let t: NqlExecResult = strata_exec_nql(db, "app", "CREATE TABLE orders")
+    assert(t.res.ok)
+    db = t.db
+
+    let i1: NqlExecResult = strata_exec_nql(db, "app", "INSERT INTO orders ID o1 VALUE {\"status\":\"paid\",\"total\":500}")
+    db = i1.db
+    let i2: NqlExecResult = strata_exec_nql(db, "app", "INSERT INTO orders ID o2 VALUE {\"status\":\"pending\",\"total\":120}")
+    db = i2.db
+
+    // Create secondary index after rows already exist -> backfills existing rows
+    let ci: NqlExecResult = strata_exec_nql(db, "app", "CREATE INDEX orders status")
+    assert(ci.res.ok)
+    db = ci.db
+
+    let sel: NqlExecResult = strata_exec_nql(db, "app", "SELECT FROM orders WHERE status = paid")
+    assert(str_contains(sel.res.body_json, "\"used_index\":true"))
+    assert(str_contains(sel.res.body_json, "\"o1\""))
+    assert(!str_contains(sel.res.body_json, "\"o2\""))
+    db = sel.db
+    assert(db.index_hits == 1)
+
+    // Update row o2 from pending -> paid; index must stay consistent
+    let upd: NqlExecResult = strata_exec_nql(db, "app", "INSERT INTO orders ID o2 VALUE {\"status\":\"paid\",\"total\":150}")
+    db = upd.db
+    let sel_pend: NqlExecResult = strata_exec_nql(db, "app", "SELECT FROM orders WHERE status = pending")
+    assert(str_contains(sel_pend.res.body_json, "\"total\":0"))
+    db = sel_pend.db
+
+    // Compact to snapshot & cold reopen -> index must survive and still serve O(1) lookups
+    db = strata_compact(db).unwrap_or(db)
+    let mut db2: StrataDb = strata_open(dir).unwrap_or(strata_empty_db(dir))
+    let sel_after: NqlExecResult = strata_exec_nql(db2, "app", "SELECT FROM orders WHERE status = paid")
+    assert(str_contains(sel_after.res.body_json, "\"used_index\":true"))
+    assert(str_contains(sel_after.res.body_json, "\"total\":2"))
+    db2 = sel_after.db
+
+    // Drop index -> query falls back to scan
+    let di: NqlExecResult = strata_exec_nql(db2, "app", "DROP INDEX orders status")
+    assert(di.res.ok)
+    db2 = di.db
+    let sel_drop: NqlExecResult = strata_exec_nql(db2, "app", "SELECT FROM orders WHERE status = paid")
+    assert(str_contains(sel_drop.res.body_json, "\"used_index\":false"))
+}
+
+pub fn test_range_operators_count_and_pagination()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/strata_test_rng_", i64_to_str(clock_now_ns()))
+    let mut db: StrataDb = strata_open(dir).unwrap_or(strata_empty_db(dir))
+    db = strata_exec_nql(db, "s", "CREATE TABLE items").db
+    db = strata_exec_nql(db, "s", "INSERT INTO items ID i1 VALUE {\"name\":\"a\",\"price\":10}").db
+    db = strata_exec_nql(db, "s", "INSERT INTO items ID i2 VALUE {\"name\":\"b\",\"price\":50}").db
+    db = strata_exec_nql(db, "s", "INSERT INTO items ID i3 VALUE {\"name\":\"c\",\"price\":100}").db
+    db = strata_exec_nql(db, "s", "INSERT INTO items ID i4 VALUE {\"name\":\"d\",\"price\":200}").db
+
+    let gt: NqlExecResult = strata_exec_nql(db, "s", "SELECT FROM items WHERE price >= 50 LIMIT 2 OFFSET 1")
+    assert(str_contains(gt.res.body_json, "\"total\":3"))
+    assert(str_contains(gt.res.body_json, "\"i3\""))
+    assert(str_contains(gt.res.body_json, "\"i4\""))
+    assert(!str_contains(gt.res.body_json, "\"i1\""))
+    db = gt.db
+
+    let cnt: NqlExecResult = strata_exec_nql(db, "s", "COUNT FROM items WHERE price > 50")
+    assert(str_contains(cnt.res.body_json, "\"count\":2"))
+    db = cnt.db
+
+    let exp: NqlExecResult = strata_exec_nql(db, "s", "EXPORT")
+    assert(str_contains(exp.res.body_json, "\"merkle_root\""))
+    assert(str_contains(exp.res.body_json, "\"entries\""))
+}
+
 pub fn test_torn_wal_recovery_compaction_and_tamper()
     uses [FS.Read, FS.Write, Clock]
 {
@@ -323,28 +417,24 @@ pub fn test_torn_wal_recovery_compaction_and_tamper()
     db = strata_put(db, "default", "k1", "v1", 0).unwrap_or(db)
     db = strata_put(db, "default", "k2", "v2", 0).unwrap_or(db)
 
-    // Simulate power-loss torn write at EOF
     let _torn: res[i64, str] = fs_append(db.wal_path, "F|3|1700|PUT|7|default|2|k3|99|partial")
     let mut rec: StrataDb = strata_open(dir).unwrap_or(strata_empty_db(dir))
     assert(rec.torn_tail)
     assert(rec.seq == 2)
     assert(str_eq(strata_get(rec, "default", "k2").unwrap_or(""), "v2"))
 
-    // Next write repairs torn tail atomically
     rec = strata_put(rec, "default", "k3", "v3", 0).unwrap_or(rec)
     assert(!rec.torn_tail)
     assert(rec.seq == 3)
     assert(strata_verify_on_disk(rec).ok)
 
-    // Compact to atomic snapshot & reopen
     rec = strata_compact(rec).unwrap_or(rec)
     let after_compact: StrataDb = strata_open(dir).unwrap_or(strata_empty_db(dir))
     assert(after_compact.seq == 3)
     assert(str_eq(strata_get(after_compact, "default", "k1").unwrap_or(""), "v1"))
     assert(str_eq(strata_get(after_compact, "default", "k3").unwrap_or(""), "v3"))
 
-    // Tamper mid-log detection
-    let mut db_t: StrataDb = strata_put(after_compact, "default", "k4", "safe", 0).unwrap_or(after_compact)
+    let db_t: StrataDb = strata_put(after_compact, "default", "k4", "safe", 0).unwrap_or(after_compact)
     let wal_orig: str = fs_read(db_t.wal_path).unwrap_or("")
     let wal_evil: str = str_replace(wal_orig, "safe", "evil")
     let _w: res[i64, str] = fs_write_atomic(db_t.wal_path, wal_evil)
@@ -352,25 +442,33 @@ pub fn test_torn_wal_recovery_compaction_and_tamper()
     assert(!vr_bad.ok)
 }
 
-pub fn test_http_dispatch_routes()
+pub fn test_http_bearer_auth_and_export()
     uses [FS.Read, FS.Write, Clock]
 {
     let dir: str = str_concat("/tmp/strata_test_http_", i64_to_str(clock_now_ns()))
     let mut db: StrataDb = strata_open(dir).unwrap_or(strata_empty_db(dir))
 
-    let h: HttpDispatchResult = strata_http_dispatch(db, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    // /health stays open even when auth token is enabled
+    let h: HttpDispatchResult = strata_http_dispatch_auth(db, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", "secret123")
     assert(str_starts_with(h.response, "HTTP/1.1 200 OK"))
-    assert(str_contains(h.response, "\"engine\":\"strata\""))
+    assert(str_contains(h.response, "\"version\":\"0.2.0\""))
     db = h.db
 
-    let p: HttpDispatchResult = strata_http_dispatch(db, "PUT /kv/greeting HTTP/1.1\r\nHost: localhost\r\n\r\nsawasdee")
+    // Missing or wrong token rejected with 401
+    let u1: HttpDispatchResult = strata_http_dispatch_auth(db, "GET /stats HTTP/1.1\r\nHost: localhost\r\n\r\n", "secret123")
+    assert(str_starts_with(u1.response, "HTTP/1.1 401"))
+    db = u1.db
+
+    // Valid Bearer token succeeds
+    let p: HttpDispatchResult = strata_http_dispatch_auth(db, "PUT /kv/greeting HTTP/1.1\r\nAuthorization: Bearer secret123\r\n\r\nsawasdee", "secret123")
     assert(str_starts_with(p.response, "HTTP/1.1 200 OK"))
     db = p.db
 
-    let g: HttpDispatchResult = strata_http_dispatch(db, "GET /kv/greeting HTTP/1.1\r\nHost: localhost\r\n\r\n")
-    assert(str_contains(g.response, "\"value\":\"sawasdee\""))
-    db = g.db
+    let exp: HttpDispatchResult = strata_http_dispatch_auth(db, "GET /export HTTP/1.1\r\nAuthorization: Bearer secret123\r\n\r\n", "secret123")
+    assert(str_starts_with(exp.response, "HTTP/1.1 200 OK"))
+    assert(str_contains(exp.response, "sawasdee"))
+    db = exp.db
 
-    let bad: HttpDispatchResult = strata_http_dispatch(db, "GET /kv/../../etc/passwd HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let bad: HttpDispatchResult = strata_http_dispatch_auth(db, "GET /kv/../../etc/passwd HTTP/1.1\r\nAuthorization: Bearer secret123\r\n\r\n", "secret123")
     assert(str_starts_with(bad.response, "HTTP/1.1 400"))
 }

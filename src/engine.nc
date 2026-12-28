@@ -5,12 +5,14 @@ import merkle
 import wal_codec
 import vector
 
-// Strata Core Storage Engine:
+// Strata Core Storage Engine (Phase 2):
 //   - Crash-safe append-only WAL (wal.strata) + BLAKE2b-256 Merkle chain
+//   - Atomic single-fsync group-commit for linear transactions (`TxLease`)
 //   - Atomic snapshot compaction (snapshot.strata via fs_write_atomic)
-//   - MVCC time-travel queries (AS OF <seq> + full key history)
-//   - Multi-model: KV + TTL, JSON Tables, Dense Vector Cosine Search
-//   - Compile-time linear ACID transactions via `linear struct TxLease`
+//   - Secondary indexes (`CREATE INDEX` / `DROP INDEX`) with O(1) equality lookup
+//   - MVCC time-travel queries (`AS OF <seq>` + full key history)
+//   - Multi-model: KV + TTL, JSON Tables (`=`, `!=`, `>`, `<`, `>=`, `<=`), Dense Vectors
+//   - Deterministic JSON backup export (`EXPORT`)
 //   - Multi-tenant namespace isolation
 //
 // Scoped strictly to FS.Read, FS.Write, Clock — ZERO network capabilities.
@@ -24,9 +26,10 @@ pub fn strata_scoped_key(tenant: str, key: str) -> str {
 }
 
 pub fn strata_empty_db(dir: str) -> StrataDb {
-    let mut empty_entries: map[str, str] = map[str, str]()
-    let mut empty_expiries: map[str, i64] = map[str, i64]()
-    let mut empty_vectors: map[str, str] = map[str, str]()
+    let empty_entries: map[str, str] = map[str, str]()
+    let empty_expiries: map[str, i64] = map[str, i64]()
+    let empty_vectors: map[str, str] = map[str, str]()
+    let empty_sec_idx: map[str, str] = map[str, str]()
     return StrataDb {
         dir: dir,
         wal_path: str_concat(dir, "/wal.strata"),
@@ -43,6 +46,9 @@ pub fn strata_empty_db(dir: str) -> StrataDb {
         vectors: empty_vectors,
         vec_ids_nl: "",
         tables_nl: "",
+        indexes_nl: "",
+        sec_index: empty_sec_idx,
+        index_hits: 0,
         torn_tail: false,
         wal_valid_len: 0,
         next_tx_id: 1,
@@ -64,14 +70,197 @@ pub fn history_encode(seq: i64, op: str, full_key: str, value: str) -> str {
     return s
 }
 
+// --- Secondary Index Helpers ------------------------------------------------
+
+pub fn idx_spec_name(table: str, field: str) -> str {
+    return str_concat(str_concat(table, "."), field)
+}
+
+pub fn idx_bucket_key(tenant: str, table: str, field: str, fval: str) -> str {
+    let mut k: str = strata_scoped_key(tenant, "idx:")
+    k = str_concat(k, table)
+    k = str_concat(k, ":")
+    k = str_concat(k, field)
+    k = str_concat(k, "=")
+    return str_concat(k, fval)
+}
+
+pub fn extract_json_field_as_str(doc: str, field: str) -> str {
+    let f_str: str = json_get_str(doc, field).unwrap_or("__STRATA_MISS__")
+    if !str_eq(f_str, "__STRATA_MISS__") {
+        return f_str
+    }
+    let f_i64: i64 = json_get_i64(doc, field).unwrap_or(-9223372036854775807)
+    if f_i64 != -9223372036854775807 {
+        return i64_to_str(f_i64)
+    }
+    return "__STRATA_MISS__"
+}
+
+pub fn split_tenant_from_full_key(full_key: str) -> str {
+    let p: i64 = find_char(full_key, ":", 0)
+    if p <= 0 {
+        return "default"
+    }
+    return str_slice(full_key, 0, p)
+}
+
+pub fn split_local_from_full_key(full_key: str) -> str {
+    let p: i64 = find_char(full_key, ":", 0)
+    if p < 0 || p + 2 > str_len(full_key) {
+        return full_key
+    }
+    return str_slice(full_key, p + 2, str_len(full_key))
+}
+
+pub fn sec_index_put_row(db_in: StrataDb, tenant: str, full_key: str, doc: str) -> StrataDb {
+    let mut db: StrataDb = db_in
+    if str_len(db.indexes_nl) == 0 {
+        return db
+    }
+    let local_key: str = split_local_from_full_key(full_key)
+    if !str_starts_with(local_key, "tbl:") {
+        return db
+    }
+    let after_tbl: str = str_slice(local_key, 4, str_len(local_key))
+    let sep: i64 = find_char(after_tbl, ":", 0)
+    if sep <= 0 {
+        return db
+    }
+    let tbl: str = str_slice(after_tbl, 0, sep)
+    let row_id: str = str_slice(after_tbl, sep + 1, str_len(after_tbl))
+    let prefix: str = str_concat(tbl, ".")
+    let scoped_prefix: str = strata_scoped_key(tenant, prefix)
+    let plen: i64 = str_len(scoped_prefix)
+
+    let total_idx: i64 = nl_count(db.indexes_nl)
+    let mut i: i64 = 0
+    while i < total_idx {
+        let spec: str = nl_at(db.indexes_nl, i)
+        if str_starts_with(spec, scoped_prefix) {
+            let field: str = str_slice(spec, plen, str_len(spec))
+            let val: str = extract_json_field_as_str(doc, field)
+            if !str_eq(val, "__STRATA_MISS__") {
+                let bk: str = idx_bucket_key(tenant, tbl, field, val)
+                let mut sm: map[str, str] = db.sec_index
+                let cur: str = sm.get(bk).unwrap_or("")
+                sm.set(bk, nl_add_unique(cur, row_id))
+                db.sec_index = sm
+            }
+        }
+        i = i + 1
+    }
+    return db
+}
+
+pub fn sec_index_remove_row(db_in: StrataDb, tenant: str, full_key: str, old_doc: str) -> StrataDb {
+    let mut db: StrataDb = db_in
+    if str_len(db.indexes_nl) == 0 {
+        return db
+    }
+    let local_key: str = split_local_from_full_key(full_key)
+    if !str_starts_with(local_key, "tbl:") {
+        return db
+    }
+    let after_tbl: str = str_slice(local_key, 4, str_len(local_key))
+    let sep: i64 = find_char(after_tbl, ":", 0)
+    if sep <= 0 {
+        return db
+    }
+    let tbl: str = str_slice(after_tbl, 0, sep)
+    let row_id: str = str_slice(after_tbl, sep + 1, str_len(after_tbl))
+    let prefix: str = str_concat(tbl, ".")
+    let scoped_prefix: str = strata_scoped_key(tenant, prefix)
+    let plen: i64 = str_len(scoped_prefix)
+
+    let total_idx: i64 = nl_count(db.indexes_nl)
+    let mut i: i64 = 0
+    while i < total_idx {
+        let spec: str = nl_at(db.indexes_nl, i)
+        if str_starts_with(spec, scoped_prefix) {
+            let field: str = str_slice(spec, plen, str_len(spec))
+            let val: str = extract_json_field_as_str(old_doc, field)
+            if !str_eq(val, "__STRATA_MISS__") {
+                let bk: str = idx_bucket_key(tenant, tbl, field, val)
+                let mut sm: map[str, str] = db.sec_index
+                let cur: str = sm.get(bk).unwrap_or("")
+                let next: str = nl_remove(cur, row_id)
+                if str_len(next) == 0 {
+                    let _rm_b: opt[str] = sm.remove(bk)
+                } else {
+                    sm.set(bk, next)
+                }
+                db.sec_index = sm
+            }
+        }
+        i = i + 1
+    }
+    return db
+}
+
+pub fn rebuild_index_for_field(db_in: StrataDb, tenant: str, tbl: str, field: str) -> StrataDb {
+    let mut db: StrataDb = db_in
+    let row_prefix: str = str_concat(str_concat("tbl:", tbl), ":")
+    let scope_prefix: str = strata_scoped_key(tenant, row_prefix)
+    let prefix_len: i64 = str_len(scope_prefix)
+    let total: i64 = nl_count(db.keys_nl)
+    let mut i: i64 = 0
+    while i < total {
+        let fk: str = nl_at(db.keys_nl, i)
+        if str_starts_with(fk, scope_prefix) {
+            let row_id: str = str_slice(fk, prefix_len, str_len(fk))
+            let doc: str = db.entries.get(fk).unwrap_or("{}")
+            let val: str = extract_json_field_as_str(doc, field)
+            if !str_eq(val, "__STRATA_MISS__") {
+                let bk: str = idx_bucket_key(tenant, tbl, field, val)
+                let mut sm: map[str, str] = db.sec_index
+                let cur: str = sm.get(bk).unwrap_or("")
+                sm.set(bk, nl_add_unique(cur, row_id))
+                db.sec_index = sm
+            }
+        }
+        i = i + 1
+    }
+    return db
+}
+
+pub fn rebuild_all_indexes(db_in: StrataDb) -> StrataDb {
+    let mut db: StrataDb = db_in
+    let total_idx: i64 = nl_count(db.indexes_nl)
+    let mut i: i64 = 0
+    while i < total_idx {
+        let spec: str = nl_at(db.indexes_nl, i)
+        let tenant: str = split_tenant_from_full_key(spec)
+        let local: str = split_local_from_full_key(spec)
+        let dot: i64 = find_char(local, ".", 0)
+        if dot > 0 {
+            let tbl: str = str_slice(local, 0, dot)
+            let field: str = str_slice(local, dot + 1, str_len(local))
+            db = rebuild_index_for_field(db, tenant, tbl, field)
+        }
+        i = i + 1
+    }
+    return db
+}
+
 pub fn apply_frame_in_mem(db_in: StrataDb, frame: WalFrame) -> StrataDb {
     let mut db: StrataDb = db_in
     let full_key: str = strata_scoped_key(frame.tenant, frame.key)
     if str_eq(frame.op, "PUT") {
+        let old_opt: opt[str] = db.entries.get(full_key)
+        match old_opt {
+            Some(old_val) => {
+                db = sec_index_remove_row(db, frame.tenant, full_key, old_val)
+            }
+            None => {}
+        }
+        let is_new_key: bool = !db.entries.has(full_key)
         let mut m: map[str, str] = db.entries
         m.set(full_key, frame.value)
         db.entries = m
-        db.keys_nl = nl_add_unique(db.keys_nl, full_key)
+        if is_new_key {
+            db.keys_nl = nl_append(db.keys_nl, full_key)
+        }
         let mut ex: map[str, i64] = db.expiries
         if frame.ttl_ms > 0 {
             ex.set(full_key, frame.ts_ms + frame.ttl_ms)
@@ -80,8 +269,16 @@ pub fn apply_frame_in_mem(db_in: StrataDb, frame: WalFrame) -> StrataDb {
         }
         db.expiries = ex
         db.history_nl = nl_append(db.history_nl, history_encode(frame.seq, "PUT", full_key, frame.value))
+        db = sec_index_put_row(db, frame.tenant, full_key, frame.value)
     }
     if str_eq(frame.op, "DEL") {
+        let old_opt: opt[str] = db.entries.get(full_key)
+        match old_opt {
+            Some(old_val) => {
+                db = sec_index_remove_row(db, frame.tenant, full_key, old_val)
+            }
+            None => {}
+        }
         let mut m: map[str, str] = db.entries
         let _rm: opt[str] = m.remove(full_key)
         db.entries = m
@@ -94,11 +291,26 @@ pub fn apply_frame_in_mem(db_in: StrataDb, frame: WalFrame) -> StrataDb {
     if str_eq(frame.op, "TBL") {
         db.tables_nl = nl_add_unique(db.tables_nl, full_key)
     }
+    if str_eq(frame.op, "IDX") {
+        db.indexes_nl = nl_add_unique(db.indexes_nl, full_key)
+        let dot: i64 = find_char(frame.key, ".", 0)
+        if dot > 0 {
+            let tbl: str = str_slice(frame.key, 0, dot)
+            let field: str = str_slice(frame.key, dot + 1, str_len(frame.key))
+            db = rebuild_index_for_field(db, frame.tenant, tbl, field)
+        }
+    }
+    if str_eq(frame.op, "IDROP") {
+        db.indexes_nl = nl_remove(db.indexes_nl, full_key)
+    }
     if str_eq(frame.op, "VEC") {
+        let is_new_vec: bool = !db.vectors.has(full_key)
         let mut vm: map[str, str] = db.vectors
         vm.set(full_key, frame.value)
         db.vectors = vm
-        db.vec_ids_nl = nl_add_unique(db.vec_ids_nl, full_key)
+        if is_new_vec {
+            db.vec_ids_nl = nl_append(db.vec_ids_nl, full_key)
+        }
     }
     if str_eq(frame.op, "VDEL") {
         let mut vm: map[str, str] = db.vectors
@@ -160,10 +372,13 @@ pub fn load_snapshot_buf(db_in: StrataDb, buf: str) -> res[StrataDb, str] {
         let exp_ms: i64 = parse_i64(str_slice(buf, v_end + 1, p_nl))
 
         if str_eq(kind, "KV") {
+            let is_new_snap: bool = !db.entries.has(key)
             let mut m: map[str, str] = db.entries
             m.set(key, val)
             db.entries = m
-            db.keys_nl = nl_add_unique(db.keys_nl, key)
+            if is_new_snap {
+                db.keys_nl = nl_append(db.keys_nl, key)
+            }
             let mut ex: map[str, i64] = db.expiries
             ex.set(key, exp_ms)
             db.expiries = ex
@@ -171,6 +386,9 @@ pub fn load_snapshot_buf(db_in: StrataDb, buf: str) -> res[StrataDb, str] {
         }
         if str_eq(kind, "TBL") {
             db.tables_nl = nl_add_unique(db.tables_nl, key)
+        }
+        if str_eq(kind, "IDX") {
+            db.indexes_nl = nl_add_unique(db.indexes_nl, key)
         }
         if str_eq(kind, "VEC") {
             let mut vm: map[str, str] = db.vectors
@@ -180,6 +398,7 @@ pub fn load_snapshot_buf(db_in: StrataDb, buf: str) -> res[StrataDb, str] {
         }
         pos = p_nl + 1
     }
+    db = rebuild_all_indexes(db)
     return Ok(db)
 }
 
@@ -222,8 +441,6 @@ pub fn strata_open(dir: str) -> res[StrataDb, str]
                 while pos < wlen && !stop {
                     let dec: WalDecodeResult = wal_decode_frame(wbuf, pos)
                     if !dec.ok {
-                        // Trailing partial/torn write at EOF -> mark for repair.
-                        // Corruption followed by another valid frame header is a hard error.
                         let next_nl: i64 = find_char(wbuf, "\n", pos)
                         if next_nl >= 0 && next_nl + 1 < wlen {
                             return Err("WAL integrity error: tampered mid-log frame")
@@ -347,7 +564,7 @@ pub fn strata_get(db: StrataDb, tenant: str, key: str) -> opt[str]
     return db.entries.get(full_key)
 }
 
-pub fn strata_scan_json(db: StrataDb, tenant: str, prefix: str, limit: i64) -> str
+pub fn strata_scan_paged_json(db: StrataDb, tenant: str, prefix: str, limit: i64, offset: i64) -> str
     uses [Clock]
 {
     let scope_prefix: str = strata_scoped_key(tenant, prefix)
@@ -356,6 +573,7 @@ pub fn strata_scan_json(db: StrataDb, tenant: str, prefix: str, limit: i64) -> s
     let now_ms: i64 = clock_now_ms()
     let total: i64 = nl_count(db.keys_nl)
     let mut out: str = "["
+    let mut seen: i64 = 0
     let mut emitted: i64 = 0
     let mut i: i64 = 0
     while i < total {
@@ -366,24 +584,33 @@ pub fn strata_scan_json(db: StrataDb, tenant: str, prefix: str, limit: i64) -> s
             if str_starts_with(fk, scope_prefix) {
                 let exp_ms: i64 = db.expiries.get(fk).unwrap_or(0)
                 if exp_ms == 0 || now_ms < exp_ms {
-                    let short_k: str = str_slice(fk, base_len, str_len(fk))
-                    let val: str = db.entries.get(fk).unwrap_or("")
-                    if emitted > 0 {
-                        out = str_concat(out, ",")
+                    if seen >= offset {
+                        let short_k: str = str_slice(fk, base_len, str_len(fk))
+                        let val: str = db.entries.get(fk).unwrap_or("")
+                        if emitted > 0 {
+                            out = str_concat(out, ",")
+                        }
+                        let mut item: str = "{\"key\":"
+                        item = str_concat(item, json_quote(short_k))
+                        item = str_concat(item, ",\"value\":")
+                        item = str_concat(item, json_quote(val))
+                        item = str_concat(item, "}")
+                        out = str_concat(out, item)
+                        emitted = emitted + 1
                     }
-                    let mut item: str = "{\"key\":"
-                    item = str_concat(item, json_quote(short_k))
-                    item = str_concat(item, ",\"value\":")
-                    item = str_concat(item, json_quote(val))
-                    item = str_concat(item, "}")
-                    out = str_concat(out, item)
-                    emitted = emitted + 1
+                    seen = seen + 1
                 }
             }
             i = i + 1
         }
     }
     return str_concat(out, "]")
+}
+
+pub fn strata_scan_json(db: StrataDb, tenant: str, prefix: str, limit: i64) -> str
+    uses [Clock]
+{
+    return strata_scan_paged_json(db, tenant, prefix, limit, 0)
 }
 
 // --- MVCC Time-Travel Queries -----------------------------------------------
@@ -467,7 +694,7 @@ pub fn strata_history_json(db: StrataDb, tenant: str, key: str) -> str {
     return str_concat(out, "]")
 }
 
-// --- JSON Document Tables ---------------------------------------------------
+// --- JSON Document Tables & Secondary Indexes -------------------------------
 
 pub fn table_row_key(table: str, id: str) -> str {
     return str_concat(str_concat("tbl:", table), str_concat(":", id))
@@ -480,6 +707,47 @@ pub fn strata_create_table(db: StrataDb, tenant: str, table: str) -> res[StrataD
         return Err("invalid table name")
     }
     return append_op(db, "TBL", tenant, table, "{}", 0)
+}
+
+pub fn strata_create_index(db: StrataDb, tenant: str, table: str, field: str) -> res[StrataDb, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    if !is_safe_ident(table) || !is_safe_ident(field) {
+        return Err("invalid table or field name")
+    }
+    let full_tbl: str = strata_scoped_key(tenant, table)
+    if !nl_contains(db.tables_nl, full_tbl) {
+        return Err(str_concat("table does not exist: ", table))
+    }
+    let spec: str = idx_spec_name(table, field)
+    return append_op(db, "IDX", tenant, spec, "eq", 0)
+}
+
+pub fn strata_drop_index(db: StrataDb, tenant: str, table: str, field: str) -> res[StrataDb, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    let spec: str = idx_spec_name(table, field)
+    return append_op(db, "IDROP", tenant, spec, "", 0)
+}
+
+pub fn strata_list_indexes_json(db: StrataDb, tenant: str) -> str {
+    let scope_base: str = strata_scoped_key(tenant, "")
+    let blen: i64 = str_len(scope_base)
+    let total: i64 = nl_count(db.indexes_nl)
+    let mut out: str = "["
+    let mut emitted: i64 = 0
+    let mut i: i64 = 0
+    while i < total {
+        let spec: str = nl_at(db.indexes_nl, i)
+        if str_starts_with(spec, scope_base) {
+            let short_spec: str = str_slice(spec, blen, str_len(spec))
+            if emitted > 0 { out = str_concat(out, ",") }
+            out = str_concat(out, json_quote(short_spec))
+            emitted = emitted + 1
+        }
+        i = i + 1
+    }
+    return str_concat(out, "]")
 }
 
 pub fn strata_table_insert(db: StrataDb, tenant: str, table: str, id: str, json_doc: str) -> res[StrataDb, str]
@@ -504,6 +772,133 @@ pub fn strata_table_delete(db: StrataDb, tenant: str, table: str, id: str) -> re
     return strata_del(db, tenant, table_row_key(table, id))
 }
 
+pub fn doc_matches_where(doc: str, where_field: str, where_op: str, where_val: str) -> bool {
+    if str_len(where_field) == 0 {
+        return true
+    }
+    let f_str: str = json_get_str(doc, where_field).unwrap_or("__STRATA_MISS__")
+    if !str_eq(f_str, "__STRATA_MISS__") {
+        if str_eq(where_op, "=") { return str_eq(f_str, where_val) }
+        if str_eq(where_op, "!=") { return !str_eq(f_str, where_val) }
+        return false
+    }
+    let f_i64: i64 = json_get_i64(doc, where_field).unwrap_or(-9223372036854775807)
+    if f_i64 == -9223372036854775807 {
+        return false
+    }
+    let target: i64 = parse_i64(where_val)
+    if str_eq(where_op, "=") { return f_i64 == target }
+    if str_eq(where_op, "!=") { return f_i64 != target }
+    if str_eq(where_op, ">") { return f_i64 > target }
+    if str_eq(where_op, "<") { return f_i64 < target }
+    if str_eq(where_op, ">=") { return f_i64 >= target }
+    if str_eq(where_op, "<=") { return f_i64 <= target }
+    return false
+}
+
+pub struct SelectOutcome {
+    db: StrataDb,
+    rows_json: str,
+    used_index: bool,
+    count: i64,
+}
+
+pub fn strata_table_select_op(
+    db_in: StrataDb,
+    tenant: str,
+    table: str,
+    where_field: str,
+    where_op: str,
+    where_val: str,
+    limit: i64,
+    offset: i64
+) -> SelectOutcome
+    uses [Clock]
+{
+    let mut db: StrataDb = db_in
+    let now_ms: i64 = clock_now_ms()
+    let mut out: str = "["
+    let mut seen: i64 = 0
+    let mut emitted: i64 = 0
+
+    // Fast path: use O(1) secondary index when `WHERE field = val` matches an active index.
+    let spec: str = strata_scoped_key(tenant, idx_spec_name(table, where_field))
+    if str_len(where_field) > 0 && str_eq(where_op, "=") && nl_contains(db.indexes_nl, spec) {
+        let bk: str = idx_bucket_key(tenant, table, where_field, where_val)
+        let bucket: str = db.sec_index.get(bk).unwrap_or("")
+        let bn: i64 = nl_count(bucket)
+        db.index_hits = db.index_hits + 1
+        let mut bi: i64 = 0
+        while bi < bn {
+            if limit > 0 && emitted >= limit {
+                bi = bn
+            } else {
+                let row_id: str = nl_at(bucket, bi)
+                let fk: str = strata_scoped_key(tenant, table_row_key(table, row_id))
+                let exp_ms: i64 = db.expiries.get(fk).unwrap_or(0)
+                if exp_ms == 0 || now_ms < exp_ms {
+                    let doc: str = db.entries.get(fk).unwrap_or("{}")
+                    if seen >= offset {
+                        if emitted > 0 { out = str_concat(out, ",") }
+                        let mut item: str = "{\"id\":"
+                        item = str_concat(item, json_quote(row_id))
+                        item = str_concat(item, ",\"doc\":")
+                        item = str_concat(item, doc)
+                        item = str_concat(item, "}")
+                        out = str_concat(out, item)
+                        emitted = emitted + 1
+                    }
+                    seen = seen + 1
+                }
+                bi = bi + 1
+            }
+        }
+        return SelectOutcome {
+            db: db,
+            rows_json: str_concat(out, "]"),
+            used_index: true,
+            count: seen,
+        }
+    }
+
+    // Full table scan fallback (supports range comparisons `>`, `<`, `>=`, `<=`, `!=`).
+    let row_prefix: str = str_concat(str_concat("tbl:", table), ":")
+    let scope_prefix: str = strata_scoped_key(tenant, row_prefix)
+    let prefix_len: i64 = str_len(scope_prefix)
+    let total: i64 = nl_count(db.keys_nl)
+    let mut i: i64 = 0
+    while i < total {
+        let fk: str = nl_at(db.keys_nl, i)
+        if str_starts_with(fk, scope_prefix) {
+            let exp_ms: i64 = db.expiries.get(fk).unwrap_or(0)
+            if exp_ms == 0 || now_ms < exp_ms {
+                let doc: str = db.entries.get(fk).unwrap_or("{}")
+                if doc_matches_where(doc, where_field, where_op, where_val) {
+                    if (limit <= 0 || emitted < limit) && seen >= offset {
+                        let row_id: str = str_slice(fk, prefix_len, str_len(fk))
+                        if emitted > 0 { out = str_concat(out, ",") }
+                        let mut item: str = "{\"id\":"
+                        item = str_concat(item, json_quote(row_id))
+                        item = str_concat(item, ",\"doc\":")
+                        item = str_concat(item, doc)
+                        item = str_concat(item, "}")
+                        out = str_concat(out, item)
+                        emitted = emitted + 1
+                    }
+                    seen = seen + 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    return SelectOutcome {
+        db: db,
+        rows_json: str_concat(out, "]"),
+        used_index: false,
+        count: seen,
+    }
+}
+
 pub fn strata_table_select_json(
     db: StrataDb,
     tenant: str,
@@ -514,57 +909,8 @@ pub fn strata_table_select_json(
 ) -> str
     uses [Clock]
 {
-    let row_prefix: str = str_concat(str_concat("tbl:", table), ":")
-    let scope_prefix: str = strata_scoped_key(tenant, row_prefix)
-    let prefix_len: i64 = str_len(scope_prefix)
-    let now_ms: i64 = clock_now_ms()
-    let total: i64 = nl_count(db.keys_nl)
-    let has_where: bool = str_len(where_field) > 0
-    let mut out: str = "["
-    let mut emitted: i64 = 0
-    let mut i: i64 = 0
-    while i < total {
-        if limit > 0 && emitted >= limit {
-            i = total
-        } else {
-            let fk: str = nl_at(db.keys_nl, i)
-            if str_starts_with(fk, scope_prefix) {
-                let exp_ms: i64 = db.expiries.get(fk).unwrap_or(0)
-                if exp_ms == 0 || now_ms < exp_ms {
-                    let row_id: str = str_slice(fk, prefix_len, str_len(fk))
-                    let doc: str = db.entries.get(fk).unwrap_or("{}")
-                    let mut matched: bool = true
-                    if has_where {
-                        let f_str: str = json_get_str(doc, where_field).unwrap_or("__STRATA_MISS__")
-                        if str_eq(f_str, "__STRATA_MISS__") {
-                            let f_i64: i64 = json_get_i64(doc, where_field).unwrap_or(-9223372036854775807)
-                            if !str_eq(i64_to_str(f_i64), where_val) {
-                                matched = false
-                            }
-                        } else {
-                            if !str_eq(f_str, where_val) {
-                                matched = false
-                            }
-                        }
-                    }
-                    if matched {
-                        if emitted > 0 {
-                            out = str_concat(out, ",")
-                        }
-                        let mut item: str = "{\"id\":"
-                        item = str_concat(item, json_quote(row_id))
-                        item = str_concat(item, ",\"doc\":")
-                        item = str_concat(item, doc)
-                        item = str_concat(item, "}")
-                        out = str_concat(out, item)
-                        emitted = emitted + 1
-                    }
-                }
-            }
-            i = i + 1
-        }
-    }
-    return str_concat(out, "]")
+    let out: SelectOutcome = strata_table_select_op(db, tenant, table, where_field, "=", where_val, limit, 0)
+    return out.rows_json
 }
 
 // --- Dense Vector Index (AI-Native) -----------------------------------------
@@ -611,7 +957,7 @@ pub fn strata_vec_search_json(db: StrataDb, tenant: str, query_csv: str, top_k: 
     return vec_search_top_k_json(query_csv, scoped_ids, scoped_vecs, top_k)
 }
 
-// --- Compile-Time Linear ACID Transactions (`linear struct TxLease`) --------
+// --- Compile-Time Linear ACID Transactions (Atomic Group-Commit) ------------
 
 pub fn strata_tx_begin(tenant: str) -> TxLease {
     let mut t: str = str_trim(tenant)
@@ -649,6 +995,8 @@ pub fn strata_tx_rollback(tx: TxLease) -> bool {
     return str_starts_with(discarded, "TX|")
 }
 
+// Encodes all operations in the transaction into ONE concatenated WAL buffer
+// and flushes them in a single atomic `fs_append` call (single-fsync group commit).
 pub fn strata_tx_commit(db_in: StrataDb, tx: TxLease) -> res[StrataDb, str]
     uses [FS.Read, FS.Write, Clock]
 {
@@ -663,6 +1011,23 @@ pub fn strata_tx_commit(db_in: StrataDb, tx: TxLease) -> res[StrataDb, str]
         return Err("invalid transaction header")
     }
     let tenant: str = str_slice(hdr, 3, str_len(hdr))
+    if !is_safe_ident(tenant) {
+        return Err("invalid tenant identifier")
+    }
+    if lines == 1 {
+        return Ok(db)
+    }
+
+    let rep: res[StrataDb, str] = repair_torn_tail_if_needed(db)
+    match rep {
+        Ok(clean_db) => { db = clean_db }
+        Err(e) => return Err(e),
+    }
+
+    let now_ms: i64 = clock_now_ms()
+    let mut cur_seq: i64 = db.seq
+    let mut cur_prev: str = db.last_leaf
+    let mut batch_buf: str = ""
     let mut i: i64 = 1
     while i < lines {
         let line: str = nl_at(raw, i)
@@ -680,17 +1045,39 @@ pub fn strata_tx_commit(db_in: StrataDb, tx: TxLease) -> res[StrataDb, str]
         let val: str = str_slice(line, v_start, v_end)
         let ttl_ms: i64 = parse_i64(str_slice(line, v_end + 1, str_len(line)))
 
-        let step: res[StrataDb, str] = append_op(db, op, tenant, key, val, ttl_ms)
-        match step {
-            Ok(next_db) => { db = next_db }
-            Err(e) => return Err(e),
+        cur_seq = cur_seq + 1
+        let frame_str: str = wal_encode_frame(cur_seq, now_ms, op, tenant, key, val, ttl_ms, cur_prev)
+        let dec: WalDecodeResult = wal_decode_frame(frame_str, 0)
+        if !dec.ok {
+            return Err("internal batch codec error")
         }
+        cur_prev = dec.frame.leaf_hex
+        batch_buf = str_concat(batch_buf, frame_str)
         i = i + 1
     }
+
+    let wr: res[i64, str] = fs_append(db.wal_path, batch_buf)
+    match wr {
+        Ok(_) => {}
+        Err(e) => return Err(str_concat("atomic batch WAL append failed: ", e)),
+    }
+
+    // Apply all verified frames in memory after durable write succeeds.
+    let total_len: i64 = str_len(batch_buf)
+    let mut pos: i64 = 0
+    while pos < total_len {
+        let dec: WalDecodeResult = wal_decode_frame(batch_buf, pos)
+        if !dec.ok {
+            return Err("internal batch replay error")
+        }
+        db = apply_frame_in_mem(db, dec.frame)
+        pos = dec.frame.end_pos
+    }
+    db.wal_valid_len = db.wal_valid_len + total_len
     return Ok(db)
 }
 
-// --- Merkle Verification & Atomic Compaction --------------------------------
+// --- Merkle Verification, Export & Atomic Compaction ------------------------
 
 pub fn strata_merkle_root_of(db: StrataDb) -> str {
     if str_len(db.leaves_nl) == 0 {
@@ -702,6 +1089,26 @@ pub fn strata_merkle_root_of(db: StrataDb) -> str {
 pub fn strata_proof_for_seq(db: StrataDb, seq: i64) -> str {
     let idx: i64 = seq - db.base_seq - 1
     return strata_merkle_proof(db.leaves_nl, idx)
+}
+
+pub fn strata_export_json(db: StrataDb, tenant: str) -> str
+    uses [Clock]
+{
+    let items: str = strata_scan_paged_json(db, tenant, "", 0, 0)
+    let idxs: str = strata_list_indexes_json(db, tenant)
+    let st: DbStats = strata_stats(db)
+    let mut j: str = "{\"ok\":true,\"tenant\":"
+    j = str_concat(j, json_quote(tenant))
+    j = str_concat(j, ",\"seq\":")
+    j = str_concat(j, i64_to_str(st.seq))
+    j = str_concat(j, ",\"merkle_root\":")
+    j = str_concat(j, json_quote(st.merkle_root))
+    j = str_concat(j, ",\"indexes\":")
+    j = str_concat(j, idxs)
+    j = str_concat(j, ",\"entries\":")
+    j = str_concat(j, items)
+    j = str_concat(j, "}")
+    return j
 }
 
 pub fn strata_verify_on_disk(db: StrataDb) -> VerifyResult
@@ -808,6 +1215,15 @@ pub fn strata_compact(db_in: StrataDb) -> res[StrataDb, str]
         ti = ti + 1
     }
 
+    let idn: i64 = nl_count(db.indexes_nl)
+    let mut ii: i64 = 0
+    while ii < idn {
+        let fi: str = nl_at(db.indexes_nl, ii)
+        body = str_concat(body, snap_encode_entry("IDX", fi, "eq", 0))
+        count = count + 1
+        ii = ii + 1
+    }
+
     let vn: i64 = nl_count(db.vec_ids_nl)
     let mut vi: i64 = 0
     while vi < vn {
@@ -846,8 +1262,57 @@ pub fn strata_stats(db: StrataDb) -> DbStats {
         live_keys: nl_count(db.keys_nl),
         wal_frames: nl_count(db.leaves_nl),
         tables_count: nl_count(db.tables_nl),
+        indexes_count: nl_count(db.indexes_nl),
+        index_hits: db.index_hits,
         vectors_count: nl_count(db.vec_ids_nl),
         merkle_root: strata_merkle_root_of(db),
         torn_tail_repaired: db.torn_tail,
     }
+}
+
+
+pub fn strata_batch_put_bench(db_in: StrataDb, tenant: str, count: i64) -> res[StrataDb, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    let mut db: StrataDb = db_in
+    let rep: res[StrataDb, str] = repair_torn_tail_if_needed(db)
+    match rep {
+        Ok(clean_db) => { db = clean_db }
+        Err(e) => return Err(e),
+    }
+    let now_ms: i64 = clock_now_ms()
+    let mut cur_seq: i64 = db.seq
+    let mut cur_prev: str = db.last_leaf
+    let mut batch_buf: str = ""
+    let mut i: i64 = 0
+    while i < count {
+        let k: str = str_concat("bench:k:", i64_to_str(i))
+        let v: str = str_concat("{\"i\":", str_concat(i64_to_str(i), ",\"engine\":\"strata\"}"))
+        cur_seq = cur_seq + 1
+        let frame_str: str = wal_encode_frame(cur_seq, now_ms, "PUT", tenant, k, v, 0, cur_prev)
+        let dec: WalDecodeResult = wal_decode_frame(frame_str, 0)
+        if !dec.ok {
+            return Err("internal batch codec error")
+        }
+        cur_prev = dec.frame.leaf_hex
+        batch_buf = str_concat(batch_buf, frame_str)
+        i = i + 1
+    }
+    let wr: res[i64, str] = fs_append(db.wal_path, batch_buf)
+    match wr {
+        Ok(_) => {}
+        Err(e) => return Err(str_concat("atomic batch WAL append failed: ", e)),
+    }
+    let total_len: i64 = str_len(batch_buf)
+    let mut pos: i64 = 0
+    while pos < total_len {
+        let dec: WalDecodeResult = wal_decode_frame(batch_buf, pos)
+        if !dec.ok {
+            return Err("internal batch replay error")
+        }
+        db = apply_frame_in_mem(db, dec.frame)
+        pos = dec.frame.end_pos
+    }
+    db.wal_valid_len = db.wal_valid_len + total_len
+    return Ok(db)
 }
