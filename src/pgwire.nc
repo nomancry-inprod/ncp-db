@@ -5,7 +5,7 @@ import merkle
 import engine
 import sql
 
-// Native Pure-NC PostgreSQL Wire Protocol v3 Server (Phase 7 — Strata v0.8.0).
+// Native Pure-NC PostgreSQL Wire Protocol v3 Server (Phase 7 — Strata v0.9.0).
 // Uses binary-safe `tcp_read_exact_hex` and `tcp_write_hex` (`uses [Net.Listen]`).
 // Zero external dependencies; NO Python bridge required for DBeaver / psql / TablePlus.
 
@@ -124,10 +124,10 @@ fn pg_send_param(fd: i64, name: str, val: str, timeout_ms: i64) -> res[i64, str]
     return pg_send_frame(fd, "53", pl, timeout_ms)
 }
 
-fn pg_send_ready(fd: i64, timeout_ms: i64) -> res[i64, str]
+fn pg_send_ready_state(fd: i64, state_hex: str, timeout_ms: i64) -> res[i64, str]
     uses [Net.Listen]
 {
-    return pg_send_frame(fd, "5a", "49", timeout_ms)
+    return pg_send_frame(fd, "5a", state_hex, timeout_ms)
 }
 
 fn pg_send_error(fd: i64, code: str, msg: str, timeout_ms: i64) -> res[i64, str]
@@ -616,12 +616,13 @@ pub fn strata_pgwire_serve(db_in: StrataDb, host: str, port: i64, max_conns: i64
 
             if authed {
                 let _ok: res[i64, str] = pg_send_frame(cli_fd, "52", "00000000", timeout_ms)
-                let _p1: res[i64, str] = pg_send_param(cli_fd, "server_version", "16.0 (Strata 0.8.0 native NC)", timeout_ms)
+                let _p1: res[i64, str] = pg_send_param(cli_fd, "server_version", "16.0 (Strata 0.9.0 native NC)", timeout_ms)
                 let _p2: res[i64, str] = pg_send_param(cli_fd, "server_encoding", "UTF8", timeout_ms)
                 let _p3: res[i64, str] = pg_send_param(cli_fd, "client_encoding", "UTF8", timeout_ms)
                 let _p4: res[i64, str] = pg_send_param(cli_fd, "standard_conforming_strings", "on", timeout_ms)
                 let _k: res[i64, str] = pg_send_frame(cli_fd, "4b", "0000000100000539", timeout_ms)
-                let _z: res[i64, str] = pg_send_ready(cli_fd, timeout_ms)
+                let mut tx_sess: SqlTxSession = sql_session_new(db)
+                let _z: res[i64, str] = pg_send_ready_state(cli_fd, sql_session_tx_status(tx_sess), timeout_ms)
 
                 let mut stmts: map[str, str] = map[str, str]()
                 let mut stmt_oids: map[str, str] = map[str, str]()
@@ -647,7 +648,7 @@ pub fn strata_pgwire_serve(db_in: StrataDb, host: str, port: i64, max_conns: i64
                         } else if str_eq(tag, "53") {
                             // Sync ('S')
                             in_error = false
-                            let _rz: res[i64, str] = pg_send_ready(cli_fd, timeout_ms)
+                            let _rz: res[i64, str] = pg_send_ready_state(cli_fd, sql_session_tx_status(tx_sess), timeout_ms)
                         } else if in_error {
                             // Ignore remaining messages in Extended Query batch until Sync
                         } else if str_eq(tag, "48") {
@@ -655,10 +656,11 @@ pub fn strata_pgwire_serve(db_in: StrataDb, host: str, port: i64, max_conns: i64
                         } else if str_eq(tag, "51") {
                             // Simple Query ('Q')
                             let q_str: str = pg_hex_to_ascii(pl_h, 0, plen)
-                            let res: SqlExecResult = strata_exec_sql(db, tenant, q_str)
-                            db = res.db
+                            let res: SqlSessionExecResult = sql_session_exec(tx_sess, tenant, q_str)
+                            tx_sess = res.session
+                            db = tx_sess.db
                             let _em: res[i64, str] = pg_emit_sql_result(cli_fd, res.body_json, res.status, timeout_ms)
-                            let _rz: res[i64, str] = pg_send_ready(cli_fd, timeout_ms)
+                            let _rz: res[i64, str] = pg_send_ready_state(cli_fd, sql_session_tx_status(tx_sess), timeout_ms)
                         } else if str_eq(tag, "50") {
                             // Parse ('P')
                             let s_end: i64 = pg_hex_find_nul(pl_h, 0, plen)
@@ -786,8 +788,9 @@ pub fn strata_pgwire_serve(db_in: StrataDb, host: str, port: i64, max_conns: i64
                                     in_error = true
                                 } else {
                                     let bsql: str = portals.get(d_name).unwrap_or("")
-                                    let res: SqlExecResult = strata_exec_sql(db, tenant, bsql)
-                                    db = res.db
+                                    let res: SqlSessionExecResult = sql_session_exec(tx_sess, tenant, bsql)
+                                    tx_sess = res.session
+                                    db = tx_sess.db
                                     let mut pb: map[str, str] = portal_body
                                     pb.set(d_name, res.body_json)
                                     portal_body = pb
@@ -827,8 +830,9 @@ pub fn strata_pgwire_serve(db_in: StrataDb, host: str, port: i64, max_conns: i64
                                 in_error = true
                             } else {
                                 let bsql: str = portals.get(p_name).unwrap_or("")
-                                let res: SqlExecResult = strata_exec_sql(db, tenant, bsql)
-                                db = res.db
+                                let res: SqlSessionExecResult = sql_session_exec(tx_sess, tenant, bsql)
+                                tx_sess = res.session
+                                db = tx_sess.db
                                 let _em: res[i64, str] = pg_emit_rows_only(cli_fd, res.body_json, res.status, timeout_ms)
                                 if res.status != 200 { in_error = true }
                             }
@@ -861,6 +865,7 @@ pub fn strata_pgwire_serve(db_in: StrataDb, host: str, port: i64, max_conns: i64
                         }
                     }
                 }
+                db = sql_session_close_abort(tx_sess)
             }
             tcp_close(cli_fd)
             served = served + 1
