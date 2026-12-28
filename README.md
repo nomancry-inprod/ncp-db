@@ -156,3 +156,19 @@ python3 tools/pgwire_bridge.py --port 5433 --strata-url http://127.0.0.1:7432 --
 ## License
 
 Apache-2.0
+
+## Connect with DBeaver / `psql` / TablePlus (Native Pure-NC PostgreSQL v3)
+
+Strata v0.8.0 includes a built-in pure NC PostgreSQL Wire Protocol v3 server (`src/pgwire.nc`) supporting both Simple Query and Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Flush`/`Sync` with `$1`/`$2` parameters, binary `int2`/`int4`/`int8`/`bool`/`NULL`, real named columns grid, and DBeaver sidebar introspection via `pg_catalog.pg_tables`, `pg_catalog.pg_attribute`, `pg_catalog.pg_type`, `information_schema.columns`). No Python bridge or extra drivers required.
+
+```bash
+./strata pgwire --dir ./data --host 127.0.0.1 --port 5433 --auth-token YOUR_TOKEN
+```
+
+**DBeaver connection settings** (New Connection → **PostgreSQL**):
+- **Host:** `127.0.0.1`
+- **Port:** `5433`
+- **Database:** `strata` (or a tenant name)
+- **Username:** `strata`
+- **Password:** `YOUR_TOKEN` (leave blank if `--auth-token` is omitted)
+- **SSL:** Disabled

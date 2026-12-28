@@ -49,7 +49,6 @@ Grounded in `nc.toml` and `src/`:
 | `src/sql.nc` | `[FS.Read, FS.Write, Clock]` (subset per fn) | 1,273 | SQL CRUD/DDL layer, named columns grid, tenant-isolated `pg_catalog`/`information_schema` introspection, StrataQL pass-through |
 | `src/server.nc` | `[IO, FS.Read, FS.Write, Clock, Net.Listen]` (dispatch uses `[FS.Read, FS.Write, Clock]`) | 239 | Zero-dependency HTTP/1.1 TCP server with optional constant-time Bearer auth |
 | `src/pgwire.nc` | `[IO, FS.Read, FS.Write, Clock, Net.Listen]` (`pg_send_*` uses `[Net.Listen]`) | 874 | Native pure-NC PostgreSQL Wire Protocol v3 server (Simple & Extended Query: `Parse`/`Bind`/`Describe`/`Execute`/`Close`, `$1`/`$2` params) |
-| `tools/pgwire_bridge.py` | — | 614 | Legacy optional zero-dependency Python PostgreSQL v3 HTTP bridge (superseded by native `strata pgwire`) |
 | `assets/architecture.svg` | — | 63 | Architecture diagram rendered in `README.md` |
 | `README.md` | — | — | Public project documentation |
 | `LICENSE` | — | — | Apache-2.0 license |
