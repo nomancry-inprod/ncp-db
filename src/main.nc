@@ -8,6 +8,7 @@ import crypto_at_rest
 import engine
 import nql
 import server
+import sql
 
 // Strata v0.4.0 — Zero-Panic, Capability-Bounded, Linear-Transaction Multi-Model DB in Pure NC.
 //
@@ -483,7 +484,7 @@ pub fn test_http_bearer_auth_and_export()
     // /health stays open even when auth token is enabled
     let h: HttpDispatchResult = strata_http_dispatch_auth(db, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", "secret123")
     assert(str_starts_with(h.response, "HTTP/1.1 200 OK"))
-    assert(str_contains(h.response, "\"version\":\"0.2.0\""))
+    assert(str_contains(h.response, "\"version\":\"0.5.0\""))
     db = h.db
 
     // Missing or wrong token rejected with 401
@@ -622,4 +623,78 @@ pub fn test_aead_survives_compaction_and_reopen()
     let got: res[opt[str], str] = strata_get_decrypted(db2, k, "vault", "api_key")
     assert(got.is_ok())
     assert(str_eq(got.unwrap_or(None).unwrap_or(""), "sk_live_secret_value_42"))
+}
+
+
+pub fn test_sql_introspection_and_crud()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/strata_test_sql_", i64_to_str(clock_now_ns()))
+    let mut db: StrataDb = strata_open(dir).unwrap_or(strata_empty_db(dir))
+
+    let v: SqlExecResult = strata_exec_sql(db, "default", "SELECT version();")
+    assert(v.status == 200)
+    assert(str_contains(v.body_json, "Strata 0.5.0"))
+    db = v.db
+
+    let d: SqlExecResult = strata_exec_sql(db, "default", "SELECT current_database();")
+    assert(str_contains(d.body_json, "strata"))
+    db = d.db
+
+    let ins1: SqlExecResult = strata_exec_sql(db, "default", "INSERT INTO users (id, name, age) VALUES ('u1', 'Somchai', 34);")
+    assert(ins1.status == 200)
+    assert(str_contains(ins1.body_json, "INSERT"))
+    db = ins1.db
+
+    let ins2: SqlExecResult = strata_exec_sql(db, "default", "INSERT INTO users (id, name, age) VALUES ('u2', 'Niran', 28);")
+    assert(ins2.status == 200)
+    db = ins2.db
+
+    let idx: SqlExecResult = strata_exec_sql(db, "default", "CREATE INDEX idx_users_name ON users (name);")
+    assert(idx.status == 200)
+    db = idx.db
+
+    let tbls: SqlExecResult = strata_exec_sql(db, "default", "SELECT schemaname, tablename FROM pg_catalog.pg_tables;")
+    assert(tbls.status == 200)
+    assert(str_contains(tbls.body_json, "users"))
+    db = tbls.db
+
+    let cnt: SqlExecResult = strata_exec_sql(db, "default", "SELECT COUNT(*) FROM users;")
+    assert(cnt.status == 200)
+    assert(str_contains(cnt.body_json, "\"2\""))
+    db = cnt.db
+
+    let sel: SqlExecResult = strata_exec_sql(db, "default", "SELECT * FROM users WHERE name = 'Somchai';")
+    assert(sel.status == 200)
+    assert(str_contains(sel.body_json, "Somchai"))
+    db = sel.db
+
+    // StrataQL pass-through inside DBeaver SQL editor
+    let putq: SqlExecResult = strata_exec_sql(db, "default", "PUT greeting sawasdee")
+    assert(putq.status == 200)
+    db = putq.db
+    let getq: SqlExecResult = strata_exec_sql(db, "default", "GET greeting")
+    assert(str_contains(getq.body_json, "sawasdee"))
+}
+
+pub fn test_http_sql_endpoint()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/strata_test_http_sql_", i64_to_str(clock_now_ns()))
+    let mut db: StrataDb = strata_open(dir).unwrap_or(strata_empty_db(dir))
+
+    let req_health: str = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+    let r_h: HttpDispatchResult = strata_http_dispatch_auth(db, req_health, "pg-secret")
+    assert(str_contains(r_h.response, "0.5.0"))
+    db = r_h.db
+
+    let req_unauth: str = "POST /sql HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nSELECT 1;"
+    let r_u: HttpDispatchResult = strata_http_dispatch_auth(db, req_unauth, "pg-secret")
+    assert(str_contains(r_u.response, "401 Unauthorized"))
+    db = r_u.db
+
+    let req_ok: str = "POST /sql HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer pg-secret\r\n\r\nSELECT version();"
+    let r_ok: HttpDispatchResult = strata_http_dispatch_auth(db, req_ok, "pg-secret")
+    assert(str_contains(r_ok.response, "200 OK"))
+    assert(str_contains(r_ok.response, "Strata 0.5.0"))
 }

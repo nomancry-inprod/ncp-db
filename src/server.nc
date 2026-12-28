@@ -4,6 +4,7 @@ import types
 import merkle
 import engine
 import nql
+import sql
 
 // Strata Live HTTP/1.1 TCP Server (Phase 2).
 // Zero external dependencies; supports optional constant-time Bearer Auth (`ct_eq`).
@@ -95,7 +96,7 @@ pub fn strata_http_dispatch_auth(db: StrataDb, raw_req: str, auth_token: str) ->
         }
         return HttpDispatchResult {
             db: db,
-            response: http_json_resp(200, "{\"ok\":true,\"engine\":\"strata\",\"version\":\"0.2.0\"}"),
+            response: http_json_resp(200, "{\"ok\":true,\"engine\":\"strata\",\"version\":\"0.5.0\"}"),
         }
     }
 
@@ -165,6 +166,11 @@ pub fn strata_http_dispatch_auth(db: StrataDb, raw_req: str, auth_token: str) ->
     if str_eq(path, "/query") && str_eq(method, "POST") {
         let out: NqlExecResult = strata_exec_nql(db, tenant, body)
         return HttpDispatchResult { db: out.db, response: http_json_resp(out.res.status, out.res.body_json) }
+    }
+
+    if str_eq(path, "/sql") && str_eq(method, "POST") {
+        let out: SqlExecResult = strata_exec_sql(db, tenant, body)
+        return HttpDispatchResult { db: out.db, response: http_json_resp(out.status, out.body_json) }
     }
 
     if str_starts_with(path, "/kv/") {

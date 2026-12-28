@@ -102,3 +102,23 @@ db = strata_tx_commit(db, tx2).unwrap_or(db)
 ## License
 
 Apache-2.0
+
+## Connect with DBeaver / `psql` / TablePlus (PostgreSQL Wire Protocol v3)
+
+Strata v0.5.0 adds a pure NC SQL compatibility layer (`src/sql.nc`, `POST /sql`) and a zero-dependency PostgreSQL Wire Protocol v3 bridge (`tools/pgwire_bridge.py`) supporting Simple Query and Extended Query flows (including DBeaver/PostgreSQL introspection for `pg_catalog.pg_tables`, `pg_catalog.pg_indexes`, `SELECT version()`, `INSERT INTO`, `SELECT * FROM`, `SELECT COUNT(*)`, `CREATE INDEX`, and transparent StrataQL pass-through).
+
+```bash
+# 1. Start Strata HTTP/1.1 server
+./strata serve --dir ./data --port 7432 --auth-token YOUR_TOKEN
+
+# 2. Start PostgreSQL v3 bridge (no extra dependencies)
+python3 tools/pgwire_bridge.py --port 5433 --strata-url http://127.0.0.1:7432 --auth-token YOUR_TOKEN
+```
+
+**DBeaver connection settings** (New Connection → **PostgreSQL**):
+- **Host:** `127.0.0.1`
+- **Port:** `5433`
+- **Database:** `strata` (or a tenant name)
+- **Username:** `strata`
+- **Password:** `YOUR_TOKEN` (leave blank if `--auth-token` is omitted)
+- **SSL:** Disabled
