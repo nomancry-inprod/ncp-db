@@ -1,0 +1,12 @@
+.nc/
+.nc-cache/
+.isurus-cache/
+*.isurus_hash
+target/
+*.out
+*.o
+*.c
+/tmp/
+strata_data/
+*.strata
+strata
