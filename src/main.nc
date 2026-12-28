@@ -509,7 +509,7 @@ pub fn test_http_bearer_auth_and_export()
     // /health stays open even when auth token is enabled
     let h: HttpDispatchResult = strata_http_dispatch_auth(db, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", "secret123")
     assert(str_starts_with(h.response, "HTTP/1.1 200 OK"))
-    assert(str_contains(h.response, "\"version\":\"0.7.0\""))
+    assert(str_contains(h.response, "\"version\":\"0.8.0\""))
     db = h.db
 
     // Missing or wrong token rejected with 401
@@ -659,7 +659,7 @@ pub fn test_sql_introspection_and_crud()
 
     let v: SqlExecResult = strata_exec_sql(db, "default", "SELECT version();")
     assert(v.status == 200)
-    assert(str_contains(v.body_json, "Strata 0.7.0"))
+    assert(str_contains(v.body_json, "Strata 0.8.0"))
     db = v.db
 
     let d: SqlExecResult = strata_exec_sql(db, "default", "SELECT current_database();")
@@ -710,7 +710,7 @@ pub fn test_http_sql_endpoint()
 
     let req_health: str = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
     let r_h: HttpDispatchResult = strata_http_dispatch_auth(db, req_health, "pg-secret")
-    assert(str_contains(r_h.response, "0.7.0"))
+    assert(str_contains(r_h.response, "0.8.0"))
     db = r_h.db
 
     let req_unauth: str = "POST /sql HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nSELECT 1;"
@@ -721,7 +721,7 @@ pub fn test_http_sql_endpoint()
     let req_ok: str = "POST /sql HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer pg-secret\r\n\r\nSELECT version();"
     let r_ok: HttpDispatchResult = strata_http_dispatch_auth(db, req_ok, "pg-secret")
     assert(str_contains(r_ok.response, "200 OK"))
-    assert(str_contains(r_ok.response, "Strata 0.7.0"))
+    assert(str_contains(r_ok.response, "Strata 0.8.0"))
 }
 
 
@@ -844,4 +844,23 @@ pub fn test_native_pgwire_codecs() {
     assert(str_eq(pg_hex_to_ascii(hx, 0, str_len(hx) / 2), "SELECT 1;"))
     assert(str_eq(pg_extract_startup_db(str_concat(pg_ascii_hex("database"), str_concat("00", str_concat(pg_ascii_hex("hospital"), "0000")))), "hospital"))
     assert(str_eq(pg_extract_startup_db(str_concat(pg_ascii_hex("database"), str_concat("00", str_concat(pg_ascii_hex("strata"), "0000")))), "default"))
+}
+
+
+pub fn test_native_pgwire_extended_params() {
+    assert(pg_hex_i16_signed("fffe", 0) == -2)
+    assert(pg_hex_i32_signed("0000002a", 0) == 42)
+    assert(pg_hex_i32_signed("ffffffff", 0) == -1)
+    assert(pg_hex_i64_signed("00000000000001c2", 0) == 450)
+    assert(pg_max_param_idx("SELECT $1, $10, '$20'") == 10)
+    let mut lits: vec[str] = vec[str]()
+    lits.push("'$2'")
+    lits.push("'secret'")
+    assert(str_eq(pg_substitute_params("SELECT $1, $2, '$1'", lits), "SELECT '$2', 'secret', '$1'"))
+    // SQL injection test vector via text literal formatting
+    let inj_h: str = pg_ascii_hex("x' OR '1'='1")
+    assert(str_eq(pg_format_param_literal(inj_h, 0, str_len(inj_h) / 2, 0, 25), "'x'' OR ''1''=''1'"))
+    assert(str_eq(pg_format_param_literal("0000002a", 0, 4, 1, 23), "42"))
+    assert(str_eq(pg_format_param_literal("01", 0, 1, 1, 16), "TRUE"))
+    assert(str_eq(pg_format_param_literal("", 0, -1, 0, 25), "NULL"))
 }

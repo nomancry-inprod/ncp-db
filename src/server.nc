@@ -96,7 +96,7 @@ pub fn strata_http_dispatch_auth(db: StrataDb, raw_req: str, auth_token: str) ->
         }
         return HttpDispatchResult {
             db: db,
-            response: http_json_resp(200, "{\"ok\":true,\"engine\":\"strata\",\"version\":\"0.7.0\"}"),
+            response: http_json_resp(200, "{\"ok\":true,\"engine\":\"strata\",\"version\":\"0.8.0\"}"),
         }
     }
 
