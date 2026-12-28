@@ -5,7 +5,7 @@ import merkle
 import engine
 import nql
 
-// Strata SQL Compatibility Layer (v0.6.0 — Tracks 1 & 2).
+// Strata SQL Compatibility Layer (v0.7.0 — Tracks 1 & 2).
 // - Full SQL CRUD/DDL: CREATE TABLE [IF NOT EXISTS], DROP TABLE [IF EXISTS],
 //   INSERT INTO, SELECT [cols|*] ... [WHERE ...] [ORDER BY ... [ASC|DESC]]
 //   [LIMIT n] [OFFSET m], UPDATE ... SET ... [WHERE ...], DELETE FROM ... WHERE ...,
@@ -1226,7 +1226,7 @@ pub fn strata_exec_sql(db: StrataDb, tenant: str, sql_raw: str) -> SqlExecResult
         return sql_ok_table(db, "SELECT", "[\"?column?\"]", "[[\"1\"]]", 1)
     }
     if str_starts_with(up, "SELECT VERSION()") {
-        return sql_ok_table(db, "SELECT", "[\"version\"]", "[[\"Strata 0.6.0 (pure NC, PostgreSQL 16.0 wire-compatible)\"]]", 1)
+        return sql_ok_table(db, "SELECT", "[\"version\"]", "[[\"Strata 0.7.0 (pure NC, PostgreSQL 16.0 wire-compatible)\"]]", 1)
     }
     if str_starts_with(up, "SELECT CURRENT_DATABASE()") {
         return sql_ok_table(db, "SELECT", "[\"current_database\"]", "[[\"strata\"]]", 1)

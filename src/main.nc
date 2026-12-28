@@ -9,6 +9,7 @@ import engine
 import nql
 import server
 import sql
+import pgwire
 
 // Strata v0.4.0 — Zero-Panic, Capability-Bounded, Linear-Transaction Multi-Model DB in Pure NC.
 //
@@ -209,6 +210,30 @@ pub fn main() -> i64
         let n: i64 = parse_i64(n_str)
         let use_batch: bool = cli_has_flag("--batch")
         return run_bench(dir, n, use_batch)
+    }
+
+    if str_eq(cmd, "pgwire") {
+        let host: str = cli_flag("--host").unwrap_or("127.0.0.1")
+        let port: i64 = parse_i64(cli_flag("--port").unwrap_or("5433"))
+        let max_conns: i64 = parse_i64(cli_flag("--max-conns").unwrap_or("0"))
+        let auth_token: str = cli_flag("--auth-token").unwrap_or("")
+        let opened: res[StrataDb, str] = strata_open(dir)
+        match opened {
+            Ok(db) => {
+                let sr: res[i64, str] = strata_pgwire_serve(db, host, port, max_conns, 5000, auth_token)
+                match sr {
+                    Ok(_n) => return 0,
+                    Err(e) => {
+                        print(str_concat("pgwire error: ", e))
+                        return 1
+                    }
+                }
+            }
+            Err(e) => {
+                print(str_concat("open error: ", e))
+                return 1
+            }
+        }
     }
 
     if str_eq(cmd, "serve") {
@@ -484,7 +509,7 @@ pub fn test_http_bearer_auth_and_export()
     // /health stays open even when auth token is enabled
     let h: HttpDispatchResult = strata_http_dispatch_auth(db, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", "secret123")
     assert(str_starts_with(h.response, "HTTP/1.1 200 OK"))
-    assert(str_contains(h.response, "\"version\":\"0.6.0\""))
+    assert(str_contains(h.response, "\"version\":\"0.7.0\""))
     db = h.db
 
     // Missing or wrong token rejected with 401
@@ -634,7 +659,7 @@ pub fn test_sql_introspection_and_crud()
 
     let v: SqlExecResult = strata_exec_sql(db, "default", "SELECT version();")
     assert(v.status == 200)
-    assert(str_contains(v.body_json, "Strata 0.6.0"))
+    assert(str_contains(v.body_json, "Strata 0.7.0"))
     db = v.db
 
     let d: SqlExecResult = strata_exec_sql(db, "default", "SELECT current_database();")
@@ -685,7 +710,7 @@ pub fn test_http_sql_endpoint()
 
     let req_health: str = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
     let r_h: HttpDispatchResult = strata_http_dispatch_auth(db, req_health, "pg-secret")
-    assert(str_contains(r_h.response, "0.6.0"))
+    assert(str_contains(r_h.response, "0.7.0"))
     db = r_h.db
 
     let req_unauth: str = "POST /sql HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nSELECT 1;"
@@ -696,7 +721,7 @@ pub fn test_http_sql_endpoint()
     let req_ok: str = "POST /sql HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer pg-secret\r\n\r\nSELECT version();"
     let r_ok: HttpDispatchResult = strata_http_dispatch_auth(db, req_ok, "pg-secret")
     assert(str_contains(r_ok.response, "200 OK"))
-    assert(str_contains(r_ok.response, "Strata 0.6.0"))
+    assert(str_contains(r_ok.response, "Strata 0.7.0"))
 }
 
 
@@ -806,4 +831,17 @@ pub fn test_sql_dbeaver_sidebar_and_tenant_isolation()
     let pt: SqlExecResult = strata_exec_sql(db, "alpha", "SELECT * FROM pg_catalog.pg_type;")
     assert(str_contains(pt.body_json, "int8"))
     assert(str_contains(pt.body_json, "text"))
+}
+
+
+pub fn test_native_pgwire_codecs() {
+    assert(str_eq(pg_i32_hex(8), "00000008"))
+    assert(str_eq(pg_i32_hex(-1), "ffffffff"))
+    assert(pg_hex_i32_be("0000000800030000", 0) == 8)
+    assert(pg_hex_i32_be("0000000800030000", 4) == 196608)
+    assert(str_eq(pg_u16_hex(3), "0003"))
+    let hx: str = pg_ascii_hex("SELECT 1;")
+    assert(str_eq(pg_hex_to_ascii(hx, 0, str_len(hx) / 2), "SELECT 1;"))
+    assert(str_eq(pg_extract_startup_db(str_concat(pg_ascii_hex("database"), str_concat("00", str_concat(pg_ascii_hex("hospital"), "0000")))), "hospital"))
+    assert(str_eq(pg_extract_startup_db(str_concat(pg_ascii_hex("database"), str_concat("00", str_concat(pg_ascii_hex("strata"), "0000")))), "default"))
 }
