@@ -484,7 +484,7 @@ pub fn test_http_bearer_auth_and_export()
     // /health stays open even when auth token is enabled
     let h: HttpDispatchResult = strata_http_dispatch_auth(db, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", "secret123")
     assert(str_starts_with(h.response, "HTTP/1.1 200 OK"))
-    assert(str_contains(h.response, "\"version\":\"0.5.0\""))
+    assert(str_contains(h.response, "\"version\":\"0.6.0\""))
     db = h.db
 
     // Missing or wrong token rejected with 401
@@ -634,7 +634,7 @@ pub fn test_sql_introspection_and_crud()
 
     let v: SqlExecResult = strata_exec_sql(db, "default", "SELECT version();")
     assert(v.status == 200)
-    assert(str_contains(v.body_json, "Strata 0.5.0"))
+    assert(str_contains(v.body_json, "Strata 0.6.0"))
     db = v.db
 
     let d: SqlExecResult = strata_exec_sql(db, "default", "SELECT current_database();")
@@ -685,7 +685,7 @@ pub fn test_http_sql_endpoint()
 
     let req_health: str = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
     let r_h: HttpDispatchResult = strata_http_dispatch_auth(db, req_health, "pg-secret")
-    assert(str_contains(r_h.response, "0.5.0"))
+    assert(str_contains(r_h.response, "0.6.0"))
     db = r_h.db
 
     let req_unauth: str = "POST /sql HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nSELECT 1;"
@@ -696,5 +696,114 @@ pub fn test_http_sql_endpoint()
     let req_ok: str = "POST /sql HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer pg-secret\r\n\r\nSELECT version();"
     let r_ok: HttpDispatchResult = strata_http_dispatch_auth(db, req_ok, "pg-secret")
     assert(str_contains(r_ok.response, "200 OK"))
-    assert(str_contains(r_ok.response, "Strata 0.5.0"))
+    assert(str_contains(r_ok.response, "Strata 0.6.0"))
+}
+
+
+pub fn test_sql_crud_ddl_order_projection()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/strata_test_sql_v06_", i64_to_str(clock_now_ns()))
+    let mut db: StrataDb = strata_open(dir).unwrap_or(strata_empty_db(dir))
+
+    let ct: SqlExecResult = strata_exec_sql(db, "default", "CREATE TABLE users (id TEXT, name TEXT, age INT, city TEXT);")
+    assert(ct.status == 200)
+    db = ct.db
+
+    let ct2: SqlExecResult = strata_exec_sql(db, "default", "CREATE TABLE IF NOT EXISTS users (id TEXT);")
+    assert(ct2.status == 200)
+    db = ct2.db
+
+    let i1: SqlExecResult = strata_exec_sql(db, "default", "INSERT INTO users (id, name, age, city) VALUES ('u1', 'Ada', 9, 'BKK');")
+    db = i1.db
+    let i2: SqlExecResult = strata_exec_sql(db, "default", "INSERT INTO users (id, name, age, city) VALUES ('u2', 'Bob', 34, 'CNX');")
+    db = i2.db
+    let i3: SqlExecResult = strata_exec_sql(db, "default", "INSERT INTO users (id, name, age) VALUES ('u3', 'Chai', 20);")
+    db = i3.db
+
+    // Real named columns grid (sparse doc -> null for missing city)
+    let sel_all: SqlExecResult = strata_exec_sql(db, "default", "SELECT * FROM users ORDER BY age ASC;")
+    assert(sel_all.status == 200)
+    assert(str_contains(sel_all.body_json, "\"columns\":[\"id\",\"name\",\"age\",\"city\"]"))
+    assert(str_contains(sel_all.body_json, "null"))
+    // Numeric sort: 9 (Ada) < 20 (Chai) < 34 (Bob)
+    let p_ada: i64 = find_char(sel_all.body_json, "A", 0)
+    let p_bob: i64 = find_char(sel_all.body_json, "B", 0)
+    assert(p_ada >= 0 && p_bob >= 0 && p_ada < p_bob)
+    db = sel_all.db
+
+    // Projection + ORDER BY DESC + LIMIT/OFFSET (sort before slice!)
+    let sel_p: SqlExecResult = strata_exec_sql(db, "default", "SELECT name, age FROM users ORDER BY age DESC LIMIT 1 OFFSET 1;")
+    assert(sel_p.status == 200)
+    assert(str_contains(sel_p.body_json, "\"columns\":[\"name\",\"age\"]"))
+    assert(str_contains(sel_p.body_json, "Chai"))
+    db = sel_p.db
+
+    // UPDATE with quoted keyword inside string literal
+    let up: SqlExecResult = strata_exec_sql(db, "default", "UPDATE users SET name = 'Ada WHERE L', age = 31 WHERE id = 'u1';")
+    assert(up.status == 200)
+    db = up.db
+    let chk_up: SqlExecResult = strata_exec_sql(db, "default", "SELECT name, age FROM users WHERE id = 'u1';")
+    assert(str_contains(chk_up.body_json, "Ada WHERE L"))
+    assert(str_contains(chk_up.body_json, "31"))
+    db = chk_up.db
+
+    // CREATE INDEX + DROP INDEX by idx_<table>_<field> convention
+    let ci: SqlExecResult = strata_exec_sql(db, "default", "CREATE INDEX idx_users_name ON users (name);")
+    assert(ci.status == 200)
+    db = ci.db
+    let di: SqlExecResult = strata_exec_sql(db, "default", "DROP INDEX idx_users_name;")
+    assert(di.status == 200)
+    db = di.db
+
+    // DELETE FROM ... WHERE predicate
+    let del: SqlExecResult = strata_exec_sql(db, "default", "DELETE FROM users WHERE age < 25;")
+    assert(del.status == 200)
+    db = del.db
+    let cnt: SqlExecResult = strata_exec_sql(db, "default", "SELECT COUNT(*) FROM users;")
+    assert(str_contains(cnt.body_json, "\"2\""))
+    db = cnt.db
+
+    // DROP TABLE persists across reopen (TDROP WAL frame)
+    let dt: SqlExecResult = strata_exec_sql(db, "default", "DROP TABLE users;")
+    assert(dt.status == 200)
+    db = dt.db
+    let miss: SqlExecResult = strata_exec_sql(db, "default", "SELECT * FROM users;")
+    assert(miss.status == 404)
+    let db2: StrataDb = strata_open(dir).unwrap_or(strata_empty_db(dir))
+    let miss2: SqlExecResult = strata_exec_sql(db2, "default", "SELECT * FROM users;")
+    assert(miss2.status == 404)
+}
+
+pub fn test_sql_dbeaver_sidebar_and_tenant_isolation()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/strata_test_sql_iso_", i64_to_str(clock_now_ns()))
+    let mut db: StrataDb = strata_open(dir).unwrap_or(strata_empty_db(dir))
+
+    db = strata_exec_sql(db, "alpha", "INSERT INTO orders (id, total, paid) VALUES ('o1', 500, true);").db
+    db = strata_exec_sql(db, "beta", "INSERT INTO secrets (id, note) VALUES ('s1', 'hidden');").db
+
+    // Tenant alpha MUST NOT see beta's table in pg_tables or information_schema.columns
+    let tbls_a: SqlExecResult = strata_exec_sql(db, "alpha", "SELECT schemaname, tablename FROM pg_catalog.pg_tables;")
+    assert(str_contains(tbls_a.body_json, "orders"))
+    assert(!str_contains(tbls_a.body_json, "secrets"))
+    assert(!str_contains(tbls_a.body_json, "alpha::"))
+
+    let cols_a: SqlExecResult = strata_exec_sql(db, "alpha", "SELECT * FROM information_schema.columns;")
+    assert(str_contains(cols_a.body_json, "orders"))
+    assert(str_contains(cols_a.body_json, "total"))
+    assert(str_contains(cols_a.body_json, "bigint"))
+    assert(str_contains(cols_a.body_json, "boolean"))
+    assert(!str_contains(cols_a.body_json, "secrets"))
+
+    // pg_attribute JOIN pg_class MUST NOT be hijacked by PG_CLASS branch
+    let attr_a: SqlExecResult = strata_exec_sql(db, "alpha", "SELECT a.attname FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON a.attrelid = c.oid;")
+    assert(str_contains(attr_a.body_json, "attrelid"))
+    assert(str_contains(attr_a.body_json, "total"))
+    assert(!str_contains(attr_a.body_json, "secrets"))
+
+    let pt: SqlExecResult = strata_exec_sql(db, "alpha", "SELECT * FROM pg_catalog.pg_type;")
+    assert(str_contains(pt.body_json, "int8"))
+    assert(str_contains(pt.body_json, "text"))
 }
