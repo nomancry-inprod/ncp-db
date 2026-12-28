@@ -1,11 +1,11 @@
-# AGENTS.md — Strata
+# AGENTS.md: Strata
 
 Guidance for AI coding agents and contributors working in `nomancry-inprod/strata`.
 
 ## Overview
 
 - **Repository**: `nomancry-inprod/strata`
-- **Current Version**: `0.8.0` (source of truth: `nc.toml` `[package].version`)
+- **Current Version**: `0.9.0` (source of truth: `nc.toml` `[package].version`)
 - **Entry Point**: `src/main.nc`
 - **Description**: Zero-panic, capability-bounded, linear-transaction multi-model database engine written in pure NC (Nomancry). Combines Key-Value (with millisecond TTL), JSON document tables with secondary indexes, dense vector Top-K cosine search, MVCC time-travel (`AS OF <seq>`, `HISTORY`), BLAKE2b-256 Merkle proofs, AEAD encryption-at-rest (`ENC1|`), incremental WAL replication, an HTTP/1.1 JSON server (`strata serve`), an SQL compatibility layer (`POST /sql`), and a native pure-NC PostgreSQL Wire Protocol v3 server (`strata pgwire`, Simple & Extended Query with `$1`/`$2` parameters).
 
@@ -37,7 +37,7 @@ Grounded in `nc.toml` and `src/`:
 
 | Path | Capabilities (`uses`) | Lines | Responsibility |
 | :--- | :--- | ---: | :--- |
-| `nc.toml` | — | 9 | Package manifest (`version = "0.8.0"`, entry, capability policy) |
+| `nc.toml` |, | 9 | Package manifest (`version = "0.9.0"`, entry, capability policy) |
 | `src/main.nc` | `[IO, FS.Read, FS.Write, Clock, CLI, Net.Listen]` | 866 | CLI dispatcher (`init`, `exec`, `stats`, `verify`, `export`, `compact`, `gc`, `replicate`, `bench`, `serve`, `pgwire`), benchmark runner, and 19-function `test_*` suite |
 | `src/types.nc` | Pure (`[]`) | 87 | `linear struct TxLease`, `StrataDb`, `WalFrame`, `DbStats`, `CommitResult`, `VerifyResult`, `QueryResult` |
 | `src/merkle.nc` | Pure (`[]`) | 270 | BLAKE2b-256 Merkle tree, inclusion proofs, constant-time `ct_eq` verification |
@@ -49,9 +49,9 @@ Grounded in `nc.toml` and `src/`:
 | `src/sql.nc` | `[FS.Read, FS.Write, Clock]` (subset per fn) | 1,273 | SQL CRUD/DDL layer, named columns grid, tenant-isolated `pg_catalog`/`information_schema` introspection, StrataQL pass-through |
 | `src/server.nc` | `[IO, FS.Read, FS.Write, Clock, Net.Listen]` (dispatch uses `[FS.Read, FS.Write, Clock]`) | 239 | Zero-dependency HTTP/1.1 TCP server with optional constant-time Bearer auth |
 | `src/pgwire.nc` | `[IO, FS.Read, FS.Write, Clock, Net.Listen]` (`pg_send_*` uses `[Net.Listen]`) | 874 | Native pure-NC PostgreSQL Wire Protocol v3 server (Simple & Extended Query: `Parse`/`Bind`/`Describe`/`Execute`/`Close`, `$1`/`$2` params) |
-| `assets/architecture.svg` | — | 63 | Architecture diagram rendered in `README.md` |
-| `README.md` | — | — | Public project documentation |
-| `LICENSE` | — | — | Apache-2.0 license |
+| `assets/architecture.svg` |: | 63 | Architecture diagram rendered in `README.md` |
+| `README.md` |: |: | Public project documentation |
+| `LICENSE` |: |: | Apache-2.0 license |
 
 ## Local Verification Commands
 
@@ -81,7 +81,7 @@ nc build --release src/main.nc -o strata
 ## Brand & File Extension Rule
 
 - Strictly use **`nc` / Nomancry**, GitHub organization **`nomancry-inprod`**, and **`.nc`** file extensions everywhere in code, docs, comments, and links.
-- Do **not** introduce legacy names (`isurus`, `yant`, `yantna`, `benthica`) or the legacy `.isr` extension.
+- Do **not** introduce legacy names (`isurus`, `yant`, `yantna`, `nomancry-inprod`) or the legacy `.isr` extension.
 
 ## Git & PR Workflow
 

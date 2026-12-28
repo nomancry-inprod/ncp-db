@@ -2,7 +2,7 @@
 
 **Zero-panic, capability-bounded, linear-transaction multi-model database engine written in pure [NC (Nomancry)](https://github.com/nomancry-inprod/nc).**
 
-*Current version: `0.8.0`*
+*Current version: `0.9.0`*
 
 ![Strata Architecture](assets/architecture.svg)
 
@@ -14,7 +14,7 @@ Strata is designed from first principles around NC's compile-time safety guarant
 - **Static Capability Isolation**: Pure query parsing, Merkle proof verification, encryption-at-rest primitives, WAL framing, and dense vector cosine search declare zero capabilities (`uses []`). Storage is strictly scoped to `[FS.Read, FS.Write, Clock]` with `Proc`, `FFI`, and outbound `Net.Http`/`Net.Https` denied in `nc.toml`.
 - **Multi-Model on One Bedrock**: Key-Value with millisecond TTL, JSON Document Tables with secondary indexes and `WHERE` filtering, Dense Vector Top-K cosine search for AI/RAG agents, and tenant namespace isolation (`tenant::<id>::<key>`).
 - **MVCC Time-Travel, Encryption-at-Rest & Cryptographic Integrity**: Every WAL frame chains `prev_hex -> leaf_hex = BLAKE2b-256(...)`, enabling point-in-time `AS OF <seq>` queries, full key lineage (`HISTORY`), Merkle inclusion proofs (`PROOF <seq>`), torn-tail crash recovery, atomic snapshot compaction (`fs_write_atomic`), and XChaCha20-Poly1305 + Keyed BLAKE2b-256 AEAD encryption-at-rest (`ENC1|`).
-- **Native Pure-NC SQL & PostgreSQL Wire Protocol v3**: Ships with a built-in SQL CRUD/DDL layer (`src/sql.nc`, `POST /sql`) and a native pure-NC PostgreSQL Wire Protocol v3 server (`src/pgwire.nc`, `strata pgwire`) supporting Simple and Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Close` with `$1`/`$2` parameters) for DBeaver, `psql`, and TablePlus—no external bridge required.
+- **Native Pure-NC SQL & PostgreSQL Wire Protocol v3**: Ships with a built-in SQL CRUD/DDL layer (`src/sql.nc`, `POST /sql`) and a native pure-NC PostgreSQL Wire Protocol v3 server (`src/pgwire.nc`, `strata pgwire`) supporting Simple and Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Close` with `$1`/`$2` parameters) for DBeaver, `psql`, and TablePlus, no external bridge required.
 
 ## Quick Start
 
@@ -86,7 +86,7 @@ db = strata_tx_commit(db, tx2).unwrap_or(db)
 
 | Method & Route | Description |
 | :--- | :--- |
-| `GET /health` | Liveness check (`{"ok":true,"engine":"strata","version":"0.8.0"}`) — always public |
+| `GET /health` | Liveness check (`{"ok":true,"engine":"strata","version":"0.9.0"}`), always public |
 | `GET /stats` | Live key, table, vector, WAL frame counts & Merkle root |
 | `GET /verify` | Full on-disk BLAKE2b-256 WAL hash-chain verification |
 | `POST /query` | Execute any StrataQL statement in request body (supports `?tenant=<id>`) |
@@ -101,7 +101,7 @@ db = strata_tx_commit(db, tx2).unwrap_or(db)
 
 ## Connect with DBeaver / `psql` / TablePlus (Native PostgreSQL Wire Protocol v3)
 
-As of v0.7.0/v0.8.0, Strata includes a native pure-NC PostgreSQL Wire Protocol v3 server (`src/pgwire.nc`) with zero external dependencies:
+As of v0.7.0/v0.9.0, Strata includes a native pure-NC PostgreSQL Wire Protocol v3 server (`src/pgwire.nc`) with zero external dependencies:
 
 - **Simple Query (`Q`)** and **Extended Query (`Parse` / `Bind` / `Describe` / `Execute` / `Close`)**
 - **Parameterized Queries** (`$1`, `$2`, ...) with safe literal escaping and binary/text format decoding
@@ -150,8 +150,8 @@ python3 tools/pgwire_bridge.py --port 5433 --strata-url http://127.0.0.1:7432 --
 | Workload | Before (v0.1.0) | After (v0.3.0) | Speedup |
 | :--- | ---: | ---: | ---: |
 | 500 durable BLAKE2b WAL writes (`--batch` group-commit) | 27,667 ms | **98 ms** | **282x** |
-| 500 in-memory key lookups | < 1 ms | **0 ms** | — |
-| Native binary size (v0.1.0 → v0.3.0) | 598 KB | **697 KB** | — |
+| 500 in-memory key lookups | < 1 ms | **0 ms** |: |
+| Native binary size (v0.1.0 → v0.3.0) | 598 KB | **697 KB** |, |
 
 ## License
 
@@ -159,7 +159,7 @@ Apache-2.0
 
 ## Connect with DBeaver / `psql` / TablePlus (Native Pure-NC PostgreSQL v3)
 
-Strata v0.8.0 includes a built-in pure NC PostgreSQL Wire Protocol v3 server (`src/pgwire.nc`) supporting both Simple Query and Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Flush`/`Sync` with `$1`/`$2` parameters, binary `int2`/`int4`/`int8`/`bool`/`NULL`, real named columns grid, and DBeaver sidebar introspection via `pg_catalog.pg_tables`, `pg_catalog.pg_attribute`, `pg_catalog.pg_type`, `information_schema.columns`). No Python bridge or extra drivers required.
+Strata v0.9.0 includes a built-in pure NC PostgreSQL Wire Protocol v3 server (`src/pgwire.nc`) supporting both Simple Query and Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Flush`/`Sync` with `$1`/`$2` parameters, binary `int2`/`int4`/`int8`/`bool`/`NULL`, real named columns grid, and DBeaver sidebar introspection via `pg_catalog.pg_tables`, `pg_catalog.pg_attribute`, `pg_catalog.pg_type`, `information_schema.columns`). No Python bridge or extra drivers required.
 
 ```bash
 ./strata pgwire --dir ./data --host 127.0.0.1 --port 5433 --auth-token YOUR_TOKEN
