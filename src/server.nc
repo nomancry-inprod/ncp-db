@@ -199,11 +199,6 @@ pub fn strata_http_dispatch_auth(db: StrataDb, raw_req: str, auth_token: str) ->
     }
 }
 
-pub fn strata_http_dispatch(db: StrataDb, raw_req: str) -> HttpDispatchResult
-    uses [FS.Read, FS.Write, Clock]
-{
-    return strata_http_dispatch_auth(db, raw_req, "")
-}
 
 pub fn strata_serve(db_in: StrataDb, host: str, port: i64, max_reqs: i64, timeout_ms: i64, auth_token: str) -> res[i64, str]
     uses [IO, FS.Read, FS.Write, Clock, Net.Listen]

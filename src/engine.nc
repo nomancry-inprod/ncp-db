@@ -650,11 +650,6 @@ pub fn strata_scan_paged_json(db: StrataDb, tenant: str, prefix: str, limit: i64
     return str_concat(out, "]")
 }
 
-pub fn strata_scan_json(db: StrataDb, tenant: str, prefix: str, limit: i64) -> str
-    uses [Clock]
-{
-    return strata_scan_paged_json(db, tenant, prefix, limit, 0)
-}
 
 // --- MVCC Time-Travel Queries -----------------------------------------------
 
@@ -942,19 +937,6 @@ pub fn strata_table_select_op(
     }
 }
 
-pub fn strata_table_select_json(
-    db: StrataDb,
-    tenant: str,
-    table: str,
-    where_field: str,
-    where_val: str,
-    limit: i64
-) -> str
-    uses [Clock]
-{
-    let out: SelectOutcome = strata_table_select_op(db, tenant, table, where_field, "=", where_val, limit, 0)
-    return out.rows_json
-}
 
 // --- Dense Vector Index (AI-Native) -----------------------------------------
 

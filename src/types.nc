@@ -40,13 +40,6 @@ pub struct DbStats {
     torn_tail_repaired: bool,
 }
 
-pub struct CommitResult {
-    ok: bool,
-    seq: i64,
-    ops_applied: i64,
-    merkle_root: str,
-    err: str,
-}
 
 pub struct VerifyResult {
     ok: bool,
