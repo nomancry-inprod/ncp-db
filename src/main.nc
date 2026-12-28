@@ -509,7 +509,7 @@ pub fn test_http_bearer_auth_and_export()
     // /health stays open even when auth token is enabled
     let h: HttpDispatchResult = strata_http_dispatch_auth(db, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", "secret123")
     assert(str_starts_with(h.response, "HTTP/1.1 200 OK"))
-    assert(str_contains(h.response, "\"version\":\"0.8.0\""))
+    assert(str_contains(h.response, "\"version\":\"0.9.0\""))
     db = h.db
 
     // Missing or wrong token rejected with 401
@@ -659,7 +659,7 @@ pub fn test_sql_introspection_and_crud()
 
     let v: SqlExecResult = strata_exec_sql(db, "default", "SELECT version();")
     assert(v.status == 200)
-    assert(str_contains(v.body_json, "Strata 0.8.0"))
+    assert(str_contains(v.body_json, "Strata 0.9.0"))
     db = v.db
 
     let d: SqlExecResult = strata_exec_sql(db, "default", "SELECT current_database();")
@@ -710,7 +710,7 @@ pub fn test_http_sql_endpoint()
 
     let req_health: str = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
     let r_h: HttpDispatchResult = strata_http_dispatch_auth(db, req_health, "pg-secret")
-    assert(str_contains(r_h.response, "0.8.0"))
+    assert(str_contains(r_h.response, "0.9.0"))
     db = r_h.db
 
     let req_unauth: str = "POST /sql HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nSELECT 1;"
@@ -721,7 +721,7 @@ pub fn test_http_sql_endpoint()
     let req_ok: str = "POST /sql HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer pg-secret\r\n\r\nSELECT version();"
     let r_ok: HttpDispatchResult = strata_http_dispatch_auth(db, req_ok, "pg-secret")
     assert(str_contains(r_ok.response, "200 OK"))
-    assert(str_contains(r_ok.response, "Strata 0.8.0"))
+    assert(str_contains(r_ok.response, "Strata 0.9.0"))
 }
 
 
@@ -863,4 +863,106 @@ pub fn test_native_pgwire_extended_params() {
     assert(str_eq(pg_format_param_literal("0000002a", 0, 4, 1, 23), "42"))
     assert(str_eq(pg_format_param_literal("01", 0, 1, 1, 16), "TRUE"))
     assert(str_eq(pg_format_param_literal("", 0, -1, 0, 25), "NULL"))
+}
+
+
+pub fn test_sql_tx_commit_rollback() uses [FS.Read, FS.Write, Clock] {
+    let dir: str = str_concat("/tmp/strata_test_sql_tx_", i64_to_str(clock_now_ms()))
+    let mut db: StrataDb = strata_open(dir).unwrap_or(strata_empty_db(dir))
+    let mut sess: SqlTxSession = sql_session_new(db)
+    assert(str_eq(sql_session_tx_status(sess), "49"))
+
+    sess = sql_session_exec(sess, "t1", "CREATE TABLE accounts (id TEXT, balance INT);").session
+    sess = sql_session_exec(sess, "t1", "INSERT INTO accounts (id, balance) VALUES ('a1', 100);").session
+
+    // BEGIN -> write -> read-your-own-writes -> ROLLBACK
+    sess = sql_session_exec(sess, "t1", "BEGIN;").session
+    assert(str_eq(sql_session_tx_status(sess), "54"))
+    sess = sql_session_exec(sess, "t1", "UPDATE accounts SET balance = 999 WHERE id = 'a1';").session
+    sess = sql_session_exec(sess, "t1", "INSERT INTO accounts (id, balance) VALUES ('a2', 500);").session
+    let mid: SqlSessionExecResult = sql_session_exec(sess, "t1", "SELECT COUNT(*) AS c FROM accounts;")
+    sess = mid.session
+    assert(str_contains(mid.body_json, "\"2\""))
+
+    sess = sql_session_exec(sess, "t1", "ROLLBACK;").session
+    assert(str_eq(sql_session_tx_status(sess), "49"))
+    let after_rb: SqlSessionExecResult = sql_session_exec(sess, "t1", "SELECT balance FROM accounts WHERE id = 'a1';")
+    sess = after_rb.session
+    assert(str_contains(after_rb.body_json, "100"))
+    let after_rb_cnt: SqlSessionExecResult = sql_session_exec(sess, "t1", "SELECT COUNT(*) AS c FROM accounts;")
+    sess = after_rb_cnt.session
+    assert(str_contains(after_rb_cnt.body_json, "\"1\""))
+
+    // Error inside tx switches status to 'E' (0x45) and ignores subsequent commands until ROLLBACK
+    sess = sql_session_exec(sess, "t1", "BEGIN;").session
+    sess = sql_session_exec(sess, "t1", "SELECT * FROM nonexistent_table;").session
+    assert(str_eq(sql_session_tx_status(sess), "45"))
+    let ignored: SqlSessionExecResult = sql_session_exec(sess, "t1", "SELECT 1;")
+    sess = ignored.session
+    assert(ignored.status == 400 && str_contains(ignored.body_json, "25P02"))
+    sess = sql_session_exec(sess, "t1", "ROLLBACK;").session
+    assert(str_eq(sql_session_tx_status(sess), "49"))
+
+    // COMMIT persists across reopen
+    sess = sql_session_exec(sess, "t1", "BEGIN;").session
+    sess = sql_session_exec(sess, "t1", "INSERT INTO accounts (id, balance) VALUES ('a3', 250);").session
+    sess = sql_session_exec(sess, "t1", "COMMIT;").session
+    assert(str_eq(sql_session_tx_status(sess), "49"))
+
+    let reopened: StrataDb = strata_open(dir).unwrap_or(strata_empty_db(dir))
+    let check_reopen: SqlExecResult = strata_exec_sql(reopened, "t1", "SELECT COUNT(*) AS c FROM accounts;")
+    assert(str_contains(check_reopen.body_json, "\"2\""))
+}
+
+
+pub fn test_sql_join_inner_and_left() uses [FS.Read, FS.Write, Clock] {
+    let dir: str = str_concat("/tmp/strata_test_sql_join_", i64_to_str(clock_now_ms()))
+    let mut db: StrataDb = strata_open(dir).unwrap_or(strata_empty_db(dir))
+    db = strata_exec_sql(db, "t1", "INSERT INTO users (id, name) VALUES ('u1', 'Alice');").db
+    db = strata_exec_sql(db, "t1", "INSERT INTO users (id, name) VALUES ('u2', 'Bob');").db
+    db = strata_exec_sql(db, "t1", "INSERT INTO orders (id, user_id, total) VALUES ('o1', 'u1', 120);").db
+    db = strata_exec_sql(db, "t1", "INSERT INTO orders (id, user_id, total) VALUES ('o2', 'u1', 80);").db
+
+    let ij: SqlExecResult = strata_exec_sql(db, "t1", "SELECT u.name, o.total FROM users u JOIN orders o ON u.id = o.user_id ORDER BY o.total DESC;")
+    assert(ij.status == 200)
+    assert(str_contains(ij.body_json, "\"row_count\":2"))
+    assert(str_contains(ij.body_json, "Alice"))
+    assert(!str_contains(ij.body_json, "Bob"))
+    assert(str_contains(ij.body_json, "[\"name\",\"total\"]"))
+
+    let lj: SqlExecResult = strata_exec_sql(db, "t1", "SELECT u.name, o.total FROM users u LEFT JOIN orders o ON u.id = o.user_id ORDER BY u.name ASC;")
+    assert(lj.status == 200)
+    assert(str_contains(lj.body_json, "\"row_count\":3"))
+    assert(str_contains(lj.body_json, "[\"Bob\",null]"))
+}
+
+
+pub fn test_sql_group_by_aggregates() uses [FS.Read, FS.Write, Clock] {
+    let dir: str = str_concat("/tmp/strata_test_sql_grp_", i64_to_str(clock_now_ms()))
+    let mut db: StrataDb = strata_open(dir).unwrap_or(strata_empty_db(dir))
+    db = strata_exec_sql(db, "t1", "INSERT INTO sales (id, dept, amount) VALUES ('s1', 'eng', 100);").db
+    db = strata_exec_sql(db, "t1", "INSERT INTO sales (id, dept, amount) VALUES ('s2', 'eng', 200);").db
+    db = strata_exec_sql(db, "t1", "INSERT INTO sales (id, dept, amount) VALUES ('s3', 'ops', 50);").db
+
+    let g: SqlExecResult = strata_exec_sql(db, "t1", "SELECT dept, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS avg_amt, MIN(amount) AS min_amt, MAX(amount) AS max_amt FROM sales GROUP BY dept ORDER BY total DESC;")
+    assert(g.status == 200)
+    assert(str_contains(g.body_json, "\"row_count\":2"))
+    assert(str_contains(g.body_json, "[\"eng\",\"2\",\"300\",\"150\",\"100\",\"200\"]"))
+    assert(str_contains(g.body_json, "[\"ops\",\"1\",\"50\",\"50\",\"50\",\"50\"]"))
+
+    // Global aggregate without GROUP BY
+    let ga: SqlExecResult = strata_exec_sql(db, "t1", "SELECT COUNT(*) AS cnt, SUM(amount) AS total FROM sales;")
+    assert(ga.status == 200)
+    assert(str_contains(ga.body_json, "[\"3\",\"350\"]"))
+
+    // JOIN + GROUP BY combined
+    db = strata_exec_sql(db, "t1", "INSERT INTO users (id, name) VALUES ('u1', 'Alice');").db
+    db = strata_exec_sql(db, "t1", "INSERT INTO users (id, name) VALUES ('u2', 'Bob');").db
+    db = strata_exec_sql(db, "t1", "INSERT INTO orders (id, user_id, total) VALUES ('o1', 'u1', 120);").db
+    db = strata_exec_sql(db, "t1", "INSERT INTO orders (id, user_id, total) VALUES ('o2', 'u1', 80);").db
+    db = strata_exec_sql(db, "t1", "INSERT INTO orders (id, user_id, total) VALUES ('o3', 'u2', 40);").db
+    let jg: SqlExecResult = strata_exec_sql(db, "t1", "SELECT u.name, COUNT(*) AS orders, SUM(o.total) AS spent FROM users u JOIN orders o ON u.id = o.user_id GROUP BY u.name ORDER BY spent DESC;")
+    assert(jg.status == 200)
+    assert(str_contains(jg.body_json, "[\"Alice\",\"2\",\"200\"]"))
+    assert(str_contains(jg.body_json, "[\"Bob\",\"1\",\"40\"]"))
 }
