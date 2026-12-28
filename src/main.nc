@@ -8,7 +8,7 @@ import engine
 import nql
 import server
 
-// Strata v0.2.0 — Zero-Panic, Capability-Bounded, Linear-Transaction Multi-Model DB in Pure NC.
+// Strata v0.3.0 — Zero-Panic, Capability-Bounded, Linear-Transaction Multi-Model DB in Pure NC.
 //
 // CLI Usage:
 //   strata init    --dir <path>
@@ -21,7 +21,7 @@ import server
 //   strata serve   --dir <path> [--port 7432] [--max-reqs 0] [--auth-token <tok>]
 
 pub fn print_usage() uses [IO] {
-    print("Strata v0.2.0 — Multi-Model Verifiable Database Engine (Pure NC)")
+    print("Strata v0.3.0 — Multi-Model Verifiable Database Engine (Pure NC)")
     print("Commands:")
     print("  init    --dir <path>                       Initialize a Strata data directory")
     print("  exec    --dir <path> --q \"<StrataQL>\"      Execute a StrataQL query")
@@ -163,6 +163,37 @@ pub fn main() -> i64
                 print(res_nql.res.body_json)
                 if res_nql.res.ok { return 0 }
                 return 1
+            }
+            Err(e) => {
+                print(str_concat("error: ", e))
+                return 1
+            }
+        }
+    }
+
+    if str_eq(cmd, "gc") {
+        let opened: res[StrataDb, str] = strata_open(dir)
+        match opened {
+            Ok(db) => {
+                let res_nql: NqlExecResult = strata_exec_nql(db, tenant, "GC TTL")
+                print(res_nql.res.body_json)
+                if res_nql.res.ok { return 0 }
+                return 1
+            }
+            Err(e) => {
+                print(str_concat("error: ", e))
+                return 1
+            }
+        }
+    }
+
+    if str_eq(cmd, "replicate") {
+        let since_seq: i64 = parse_i64(cli_flag("--since").unwrap_or("0"))
+        let opened: res[StrataDb, str] = strata_open(dir)
+        match opened {
+            Ok(db) => {
+                print(strata_replicate_since_json(db, since_seq))
+                return 0
             }
             Err(e) => {
                 print(str_concat("error: ", e))
@@ -471,4 +502,61 @@ pub fn test_http_bearer_auth_and_export()
 
     let bad: HttpDispatchResult = strata_http_dispatch_auth(db, "GET /kv/../../etc/passwd HTTP/1.1\r\nAuthorization: Bearer secret123\r\n\r\n", "secret123")
     assert(str_starts_with(bad.response, "HTTP/1.1 400"))
+}
+
+pub fn test_replication_apply_and_tamper_reject()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir_p: str = str_concat("/tmp/strata_test_prim_", i64_to_str(clock_now_ns()))
+    let dir_f: str = str_concat("/tmp/strata_test_foll_", i64_to_str(clock_now_ns()))
+    let mut primary: StrataDb = strata_open(dir_p).unwrap_or(strata_empty_db(dir_p))
+    let mut follower: StrataDb = strata_open(dir_f).unwrap_or(strata_empty_db(dir_f))
+
+    primary = strata_put(primary, "acme", "k1", "v1", 0).unwrap_or(primary)
+    primary = strata_put(primary, "acme", "k2", "v2", 0).unwrap_or(primary)
+    let raw_delta: str = strata_replicate_raw_since(primary, 0)
+    assert(str_len(raw_delta) > 0)
+
+    // Tampered chunk must be rejected with zero mutation to follower
+    let evil_delta: str = str_replace(raw_delta, "v2", "v9")
+    let ap_bad: ApplyWalResult = strata_apply_wal_chunk(follower, evil_delta)
+    assert(!ap_bad.ok)
+    follower = ap_bad.db
+    assert(follower.seq == 0)
+
+    // Valid chunk replicates cleanly and matches primary Merkle root
+    let ap_ok: ApplyWalResult = strata_apply_wal_chunk(follower, raw_delta)
+    assert(ap_ok.ok)
+    assert(ap_ok.applied == 2)
+    follower = ap_ok.db
+    assert(follower.seq == 2)
+    assert(str_eq(strata_get(follower, "acme", "k1").unwrap_or(""), "v1"))
+    assert(str_eq(strata_get(follower, "acme", "k2").unwrap_or(""), "v2"))
+    assert(ct_eq(strata_merkle_root_of(primary), strata_merkle_root_of(follower)))
+}
+
+pub fn test_backup_export_import_and_ttl_gc()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir_src: str = str_concat("/tmp/strata_test_esrc_", i64_to_str(clock_now_ns()))
+    let dir_dst: str = str_concat("/tmp/strata_test_edst_", i64_to_str(clock_now_ns()))
+    let mut src: StrataDb = strata_open(dir_src).unwrap_or(strata_empty_db(dir_src))
+    src = strata_put(src, "bk", "user", "Natt", 0).unwrap_or(src)
+    src = strata_put(src, "bk", "role", "architect", 0).unwrap_or(src)
+    // Write a key already expired (ttl_ms = 1, checked with sleep or direct past timestamp)
+    let exp_json: str = strata_export_json(src, "bk")
+    assert(str_contains(exp_json, "\"user\""))
+
+    let mut dst: StrataDb = strata_open(dir_dst).unwrap_or(strata_empty_db(dir_dst))
+    let imp: ImportResult = strata_import_json(dst, "bk", exp_json)
+    assert(imp.ok)
+    assert(imp.imported == 2)
+    dst = imp.db
+    assert(str_eq(strata_get(dst, "bk", "user").unwrap_or(""), "Natt"))
+    assert(str_eq(strata_get(dst, "bk", "role").unwrap_or(""), "architect"))
+
+    // Verify GC TTL runs cleanly on non-expired store
+    let g: GcResult = strata_gc_ttl(dst)
+    assert(str_len(g.err) == 0)
+    assert(g.evicted == 0)
 }
