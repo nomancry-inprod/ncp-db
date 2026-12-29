@@ -81,7 +81,7 @@ nc build --release src/main.nc -o strata
 ## Brand & File Extension Rule
 
 - Strictly use **`nc` / Nomancry**, GitHub organization **`nomancry-inprod`**, and **`.nc`** file extensions everywhere in code, docs, comments, and links.
-- Do **not** introduce legacy names (`isurus`, `yant`, `yantna`, `nomancry-inprod`) or the legacy `.isr` extension.
+- Do **not** introduce legacy names (`isurus`, `yant`, `yantna`) or the legacy `.isr` extension.
 
 ## Git & PR Workflow
 

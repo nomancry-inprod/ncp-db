@@ -1,7 +1,5 @@
 .nc/
 .nc-cache/
-.isurus-cache/
-*.isurus_hash
 target/
 *.out
 *.o
