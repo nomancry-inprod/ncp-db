@@ -8,7 +8,7 @@
 
 # ncp-db
 
-**Zero-panic, capability-bounded, linear-transaction multi-model database engine written in pure [NC (Nomancry)](https://github.com/nomancry-inprod/nc).**
+**Zero-panic, capability-bounded, linear-transaction multi-model database engine written in pure [NC (Nomancry)](https://github.com/nomancry-inprod/nomancry).**
 
 *Current version: `0.9.0`*
 
