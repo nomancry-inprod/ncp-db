@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/brand/logo-y2k.png" width="280" alt="ncp-db logo">
+</p>
+
 # ncp-db
 
 **Zero-panic, capability-bounded, linear-transaction multi-model database engine written in pure [NC (Nomancry)](https://github.com/nomancry-inprod/nc).**
