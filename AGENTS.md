@@ -1,10 +1,10 @@
 # AGENTS.md: Strata
 
-Guidance for AI coding agents and contributors working in `nomancry-inprod/strata`.
+Guidance for AI coding agents and contributors working in `nomancry-inprod/ncp-db`.
 
 ## Overview
 
-- **Repository**: `nomancry-inprod/strata`
+- **Repository**: `nomancry-inprod/ncp-db`
 - **Current Version**: `0.9.0` (source of truth: `nc.toml` `[package].version`)
 - **Entry Point**: `src/main.nc`
 - **Description**: Zero-panic, capability-bounded, linear-transaction multi-model database engine written in pure NC (Nomancry). Combines Key-Value (with millisecond TTL), JSON document tables with secondary indexes, dense vector Top-K cosine search, MVCC time-travel (`AS OF <seq>`, `HISTORY`), BLAKE2b-256 Merkle proofs, AEAD encryption-at-rest (`ENC1|`), incremental WAL replication, an HTTP/1.1 JSON server (`strata serve`), an SQL compatibility layer (`POST /sql`), and a native pure-NC PostgreSQL Wire Protocol v3 server (`strata pgwire`, Simple & Extended Query with `$1`/`$2` parameters).
