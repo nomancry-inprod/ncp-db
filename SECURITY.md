@@ -9,7 +9,7 @@
 
 ## Reporting a vulnerability
 
-Report security bugs privately through GitHub private vulnerability reporting on `nomancry-inprod/strata`. Do not open public issues for suspected vulnerabilities.
+Report security bugs privately through GitHub private vulnerability reporting on `nomancry-inprod/ncp-db`. Do not open public issues for suspected vulnerabilities.
 
 ## Security model and operational caveats
 

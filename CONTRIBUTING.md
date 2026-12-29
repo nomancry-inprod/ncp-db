@@ -1,6 +1,6 @@
 # Contributing
 
-Contributions to `nomancry-inprod/strata` are licensed under Apache-2.0 (`LICENSE`).
+Contributions to `nomancry-inprod/ncp-db` are licensed under Apache-2.0 (`LICENSE`).
 
 ## Local verification
 
