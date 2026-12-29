@@ -5,6 +5,7 @@ import merkle
 import wal_codec
 import vector
 import crypto_at_rest
+import reflex_filter
 
 // Strata Core Storage Engine (Phase 2):
 //   - Crash-safe append-only WAL (wal.strata) + BLAKE2b-256 Merkle chain
@@ -53,6 +54,7 @@ pub fn strata_empty_db(dir: str) -> StrataDb {
         torn_tail: false,
         wal_valid_len: 0,
         next_tx_id: 1,
+        key_filter: reflex_filter_new(4096),
     }
 }
 
@@ -261,6 +263,7 @@ pub fn apply_frame_in_mem(db_in: StrataDb, frame: WalFrame) -> StrataDb {
         db.entries = m
         if is_new_key {
             db.keys_nl = nl_append(db.keys_nl, full_key)
+            db.key_filter = reflex_filter_insert(db.key_filter, full_key)
         }
         let mut ex: map[str, i64] = db.expiries
         if frame.ttl_ms > 0 {
@@ -421,6 +424,7 @@ pub fn load_snapshot_buf(db_in: StrataDb, buf: str) -> res[StrataDb, str] {
             db.entries = m
             if is_new_snap {
                 db.keys_nl = nl_append(db.keys_nl, key)
+                db.key_filter = reflex_filter_insert(db.key_filter, key)
             }
             let mut ex: map[str, i64] = db.expiries
             ex.set(key, exp_ms)
@@ -599,6 +603,9 @@ pub fn strata_get(db: StrataDb, tenant: str, key: str) -> opt[str]
     uses [Clock]
 {
     let full_key: str = strata_scoped_key(tenant, key)
+    if !reflex_filter_should_probe_disk(db.key_filter, full_key) {
+        return None
+    }
     let exp_opt: opt[i64] = db.expiries.get(full_key)
     let exp_ms: i64 = exp_opt.unwrap_or(0)
     if exp_ms > 0 && clock_now_ms() >= exp_ms {

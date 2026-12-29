@@ -1,5 +1,7 @@
 mod types
 
+import nc_reflex
+
 // Core data types and linear transaction lease for Strata.
 //
 // `TxLease` is a compile-time `linear struct`: every opened transaction MUST
@@ -77,4 +79,5 @@ pub struct StrataDb {
     torn_tail: bool,
     wal_valid_len: i64,
     next_tx_id: i64,
+    key_filter: BloomFilter,
 }

@@ -12,7 +12,7 @@ import sql
 import pgwire
 import reflex_filter
 
-// Strata v0.4.0 — Zero-Panic, Capability-Bounded, Linear-Transaction Multi-Model DB in Pure NC.
+// Strata v0.9.0 — Zero-Panic, Capability-Bounded, Linear-Transaction Multi-Model DB in Pure NC.
 //
 // CLI Usage:
 //   strata init    --dir <path>
@@ -25,7 +25,7 @@ import reflex_filter
 //   strata serve   --dir <path> [--port 7432] [--max-reqs 0] [--auth-token <tok>]
 
 pub fn print_usage() uses [IO] {
-    print("Strata v0.4.0 — Multi-Model Verifiable Database Engine (Pure NC)")
+    print("Strata v0.9.0 — Multi-Model Verifiable Database Engine (Pure NC)")
     print("Commands:")
     print("  init    --dir <path>                       Initialize a Strata data directory")
     print("  exec    --dir <path> --q \"<StrataQL>\"      Execute a StrataQL query")
