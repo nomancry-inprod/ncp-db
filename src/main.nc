@@ -215,8 +215,16 @@ pub fn main() -> i64
 
     if str_eq(cmd, "pgwire") {
         let host: str = cli_flag("--host").unwrap_or("127.0.0.1")
-        let port: i64 = parse_i64(cli_flag("--port").unwrap_or("5433"))
-        let max_conns: i64 = parse_i64(cli_flag("--max-conns").unwrap_or("0"))
+        let mut port: i64 = 5433
+        match parse_listen_port(cli_flag("--port").unwrap_or("5433")) {
+            Ok(p) => { port = p.raw() }
+            Err(e) => { print(str_concat("error: invalid --port: ", e)) return 1 }
+        }
+        let mut max_conns: i64 = 0
+        match parse_non_neg_count(cli_flag("--max-conns").unwrap_or("0")) {
+            Ok(c) => { max_conns = c.raw() }
+            Err(e) => { print(str_concat("error: invalid --max-conns: ", e)) return 1 }
+        }
         let auth_token: str = cli_flag("--auth-token").unwrap_or("")
         let opened: res[NcpDb, str] = ncp_db_open(dir)
         match opened {
@@ -239,8 +247,16 @@ pub fn main() -> i64
 
     if str_eq(cmd, "serve") {
         let host: str = cli_flag("--host").unwrap_or("127.0.0.1")
-        let port: i64 = parse_i64(cli_flag("--port").unwrap_or("7432"))
-        let max_reqs: i64 = parse_i64(cli_flag("--max-reqs").unwrap_or("0"))
+        let mut port: i64 = 7432
+        match parse_listen_port(cli_flag("--port").unwrap_or("7432")) {
+            Ok(p) => { port = p.raw() }
+            Err(e) => { print(str_concat("error: invalid --port: ", e)) return 1 }
+        }
+        let mut max_reqs: i64 = 0
+        match parse_non_neg_count(cli_flag("--max-reqs").unwrap_or("0")) {
+            Ok(c) => { max_reqs = c.raw() }
+            Err(e) => { print(str_concat("error: invalid --max-reqs: ", e)) return 1 }
+        }
         let auth_token: str = cli_flag("--auth-token").unwrap_or("")
         let opened: res[NcpDb, str] = ncp_db_open(dir)
         match opened {
@@ -1132,4 +1148,39 @@ pub fn test_http_metrics_and_multi_query_params() uses [FS.Read, FS.Write, Clock
     assert(bad2.status == 400)
     let bad3: SqlExecResult = ncp_db_exec_sql(db, "org2", "INSERT INTO t VALUES")
     assert(bad3.status == 400)
+}
+
+pub fn test_ncp_db_validated_cli_boundaries() {
+    let fixed: ListenPort = ListenPort(7432)
+    assert_eq(fixed.raw(), 7432)
+    let pg: ListenPort = ListenPort(5433)
+    assert_eq(pg.raw(), 5433)
+    match parse_listen_port("0") {
+        Ok(p) => assert_eq(p.raw(), 0),
+        Err(_) => assert(false),
+    }
+    match parse_listen_port("65535") {
+        Ok(p) => assert_eq(p.raw(), 65535),
+        Err(_) => assert(false),
+    }
+    match parse_listen_port("-1") {
+        Ok(_) => assert(false),
+        Err(_) => assert(true),
+    }
+    match parse_listen_port("65536") {
+        Ok(_) => assert(false),
+        Err(_) => assert(true),
+    }
+    match parse_listen_port("secret-bad-port-sentinel") {
+        Ok(_) => assert(false),
+        Err(msg) => assert(!str_contains(msg, "secret-bad-port-sentinel")),
+    }
+    match parse_non_neg_count("0") {
+        Ok(c) => assert_eq(c.raw(), 0),
+        Err(_) => assert(false),
+    }
+    match parse_non_neg_count("-5") {
+        Ok(_) => assert(false),
+        Err(_) => assert(true),
+    }
 }
