@@ -7,10 +7,10 @@ import vector
 import crypto_at_rest
 import reflex_filter
 
-// Strata Core Storage Engine (Phase 2):
-//   - Crash-safe append-only WAL (wal.strata) + BLAKE2b-256 Merkle chain
+// ncp-db Core Storage Engine (Phase 2):
+//   - Crash-safe append-only WAL (wal.ncpdb) + BLAKE2b-256 Merkle chain
 //   - Atomic single-fsync group-commit for linear transactions (`TxLease`)
-//   - Atomic snapshot compaction (snapshot.strata via fs_write_atomic)
+//   - Atomic snapshot compaction (snapshot.ncpdb via fs_write_atomic)
 //   - Secondary indexes (`CREATE INDEX` / `DROP INDEX`) with O(1) equality lookup
 //   - MVCC time-travel queries (`AS OF <seq>` + full key history)
 //   - Multi-model: KV + TTL, JSON Tables (`=`, `!=`, `>`, `<`, `>=`, `<=`), Dense Vectors
@@ -19,7 +19,7 @@ import reflex_filter
 //
 // Scoped strictly to FS.Read, FS.Write, Clock — ZERO network capabilities.
 
-pub fn strata_scoped_key(tenant: str, key: str) -> str {
+pub fn ncp_db_scoped_key(tenant: str, key: str) -> str {
     let mut t: str = str_trim(tenant)
     if str_len(t) == 0 {
         t = "default"
@@ -27,19 +27,19 @@ pub fn strata_scoped_key(tenant: str, key: str) -> str {
     return str_concat(str_concat(t, "::"), key)
 }
 
-pub fn strata_empty_db(dir: str) -> StrataDb {
+pub fn ncp_db_empty_db(dir: str) -> NcpDb {
     let empty_entries: map[str, str] = map[str, str]()
     let empty_expiries: map[str, i64] = map[str, i64]()
     let empty_vectors: map[str, str] = map[str, str]()
     let empty_sec_idx: map[str, str] = map[str, str]()
-    return StrataDb {
+    return NcpDb {
         dir: dir,
-        wal_path: str_concat(dir, "/wal.strata"),
-        snap_path: str_concat(dir, "/snapshot.strata"),
+        wal_path: str_concat(dir, "/wal.ncpdb"),
+        snap_path: str_concat(dir, "/snapshot.ncpdb"),
         base_seq: 0,
-        base_root: strata_zero_hash(),
+        base_root: ncp_db_zero_hash(),
         seq: 0,
-        last_leaf: strata_zero_hash(),
+        last_leaf: ncp_db_zero_hash(),
         leaves_nl: "",
         keys_nl: "",
         entries: empty_entries,
@@ -110,7 +110,7 @@ pub fn idx_spec_name(table: str, field: str) -> str {
 }
 
 pub fn idx_bucket_key(tenant: str, table: str, field: str, fval: str) -> str {
-    let mut k: str = strata_scoped_key(tenant, "idx:")
+    let mut k: str = ncp_db_scoped_key(tenant, "idx:")
     k = str_concat(k, table)
     k = str_concat(k, ":")
     k = str_concat(k, field)
@@ -119,15 +119,15 @@ pub fn idx_bucket_key(tenant: str, table: str, field: str, fval: str) -> str {
 }
 
 pub fn extract_json_field_as_str(doc: str, field: str) -> str {
-    let f_str: str = json_get_str(doc, field).unwrap_or("__STRATA_MISS__")
-    if !str_eq(f_str, "__STRATA_MISS__") {
+    let f_str: str = json_get_str(doc, field).unwrap_or("__NCP_DB_MISS__")
+    if !str_eq(f_str, "__NCP_DB_MISS__") {
         return f_str
     }
     let f_i64: i64 = json_get_i64(doc, field).unwrap_or(-9223372036854775807)
     if f_i64 != -9223372036854775807 {
         return i64_to_str(f_i64)
     }
-    return "__STRATA_MISS__"
+    return "__NCP_DB_MISS__"
 }
 
 pub fn split_tenant_from_full_key(full_key: str) -> str {
@@ -146,8 +146,8 @@ pub fn split_local_from_full_key(full_key: str) -> str {
     return str_slice(full_key, p + 2, str_len(full_key))
 }
 
-pub fn sec_index_put_row(db_in: StrataDb, tenant: str, full_key: str, doc: str) -> StrataDb {
-    let mut db: StrataDb = db_in
+pub fn sec_index_put_row(db_in: NcpDb, tenant: str, full_key: str, doc: str) -> NcpDb {
+    let mut db: NcpDb = db_in
     if str_len(db.indexes_nl) == 0 {
         return db
     }
@@ -163,7 +163,7 @@ pub fn sec_index_put_row(db_in: StrataDb, tenant: str, full_key: str, doc: str) 
     let tbl: str = str_slice(after_tbl, 0, sep)
     let row_id: str = str_slice(after_tbl, sep + 1, str_len(after_tbl))
     let prefix: str = str_concat(tbl, ".")
-    let scoped_prefix: str = strata_scoped_key(tenant, prefix)
+    let scoped_prefix: str = ncp_db_scoped_key(tenant, prefix)
     let plen: i64 = str_len(scoped_prefix)
 
     let total_idx: i64 = nl_count(db.indexes_nl)
@@ -173,7 +173,7 @@ pub fn sec_index_put_row(db_in: StrataDb, tenant: str, full_key: str, doc: str) 
         if str_starts_with(spec, scoped_prefix) {
             let field: str = str_slice(spec, plen, str_len(spec))
             let val: str = extract_json_field_as_str(doc, field)
-            if !str_eq(val, "__STRATA_MISS__") {
+            if !str_eq(val, "__NCP_DB_MISS__") {
                 let bk: str = idx_bucket_key(tenant, tbl, field, val)
                 let mut sm: map[str, str] = db.sec_index
                 let cur: str = sm.get(bk).unwrap_or("")
@@ -186,8 +186,8 @@ pub fn sec_index_put_row(db_in: StrataDb, tenant: str, full_key: str, doc: str) 
     return db
 }
 
-pub fn sec_index_remove_row(db_in: StrataDb, tenant: str, full_key: str, old_doc: str) -> StrataDb {
-    let mut db: StrataDb = db_in
+pub fn sec_index_remove_row(db_in: NcpDb, tenant: str, full_key: str, old_doc: str) -> NcpDb {
+    let mut db: NcpDb = db_in
     if str_len(db.indexes_nl) == 0 {
         return db
     }
@@ -203,7 +203,7 @@ pub fn sec_index_remove_row(db_in: StrataDb, tenant: str, full_key: str, old_doc
     let tbl: str = str_slice(after_tbl, 0, sep)
     let row_id: str = str_slice(after_tbl, sep + 1, str_len(after_tbl))
     let prefix: str = str_concat(tbl, ".")
-    let scoped_prefix: str = strata_scoped_key(tenant, prefix)
+    let scoped_prefix: str = ncp_db_scoped_key(tenant, prefix)
     let plen: i64 = str_len(scoped_prefix)
 
     let total_idx: i64 = nl_count(db.indexes_nl)
@@ -213,7 +213,7 @@ pub fn sec_index_remove_row(db_in: StrataDb, tenant: str, full_key: str, old_doc
         if str_starts_with(spec, scoped_prefix) {
             let field: str = str_slice(spec, plen, str_len(spec))
             let val: str = extract_json_field_as_str(old_doc, field)
-            if !str_eq(val, "__STRATA_MISS__") {
+            if !str_eq(val, "__NCP_DB_MISS__") {
                 let bk: str = idx_bucket_key(tenant, tbl, field, val)
                 let mut sm: map[str, str] = db.sec_index
                 let cur: str = sm.get(bk).unwrap_or("")
@@ -231,10 +231,10 @@ pub fn sec_index_remove_row(db_in: StrataDb, tenant: str, full_key: str, old_doc
     return db
 }
 
-pub fn rebuild_index_for_field(db_in: StrataDb, tenant: str, tbl: str, field: str) -> StrataDb {
-    let mut db: StrataDb = db_in
+pub fn rebuild_index_for_field(db_in: NcpDb, tenant: str, tbl: str, field: str) -> NcpDb {
+    let mut db: NcpDb = db_in
     let row_prefix: str = str_concat(str_concat("tbl:", tbl), ":")
-    let scope_prefix: str = strata_scoped_key(tenant, row_prefix)
+    let scope_prefix: str = ncp_db_scoped_key(tenant, row_prefix)
     let prefix_len: i64 = str_len(scope_prefix)
     let total: i64 = db.keys_vec.len()
     let mut i: i64 = 0
@@ -244,7 +244,7 @@ pub fn rebuild_index_for_field(db_in: StrataDb, tenant: str, tbl: str, field: st
             let row_id: str = str_slice(fk, prefix_len, str_len(fk))
             let doc: str = db.entries.get(fk).unwrap_or("{}")
             let val: str = extract_json_field_as_str(doc, field)
-            if !str_eq(val, "__STRATA_MISS__") {
+            if !str_eq(val, "__NCP_DB_MISS__") {
                 let bk: str = idx_bucket_key(tenant, tbl, field, val)
                 let mut sm: map[str, str] = db.sec_index
                 let cur: str = sm.get(bk).unwrap_or("")
@@ -257,8 +257,8 @@ pub fn rebuild_index_for_field(db_in: StrataDb, tenant: str, tbl: str, field: st
     return db
 }
 
-pub fn rebuild_all_indexes(db_in: StrataDb) -> StrataDb {
-    let mut db: StrataDb = db_in
+pub fn rebuild_all_indexes(db_in: NcpDb) -> NcpDb {
+    let mut db: NcpDb = db_in
     let total_idx: i64 = nl_count(db.indexes_nl)
     let mut i: i64 = 0
     while i < total_idx {
@@ -276,9 +276,9 @@ pub fn rebuild_all_indexes(db_in: StrataDb) -> StrataDb {
     return db
 }
 
-pub fn apply_frame_in_mem(db_in: StrataDb, frame: WalFrame) -> StrataDb {
-    let mut db: StrataDb = db_in
-    let full_key: str = strata_scoped_key(frame.tenant, frame.key)
+pub fn apply_frame_in_mem(db_in: NcpDb, frame: WalFrame) -> NcpDb {
+    let mut db: NcpDb = db_in
+    let full_key: str = ncp_db_scoped_key(frame.tenant, frame.key)
     if str_eq(frame.op, "PUT") {
         let old_opt: opt[str] = db.entries.get(full_key)
         match old_opt {
@@ -349,7 +349,7 @@ pub fn apply_frame_in_mem(db_in: StrataDb, frame: WalFrame) -> StrataDb {
         let mut ts: map[str, bool] = db.table_set
         let _rm_t: opt[bool] = ts.remove(full_key)
         db.table_set = ts
-        let row_prefix: str = strata_scoped_key(frame.tenant, str_concat(str_concat("tbl:", frame.key), ":"))
+        let row_prefix: str = ncp_db_scoped_key(frame.tenant, str_concat(str_concat("tbl:", frame.key), ":"))
         let total_k: i64 = db.keys_vec.len()
         let mut kept_keys: str = ""
         let mut kept_kv: vec[str] = vec[str]()
@@ -378,7 +378,7 @@ pub fn apply_frame_in_mem(db_in: StrataDb, frame: WalFrame) -> StrataDb {
         }
         db.keys_nl = kept_keys
         db.keys_vec = kept_kv
-        let idx_prefix: str = strata_scoped_key(frame.tenant, str_concat(frame.key, "."))
+        let idx_prefix: str = ncp_db_scoped_key(frame.tenant, str_concat(frame.key, "."))
         let total_i: i64 = nl_count(db.indexes_nl)
         let mut kept_idx: str = ""
         let mut ix: map[str, bool] = db.index_set
@@ -433,8 +433,8 @@ pub fn apply_frame_in_mem(db_in: StrataDb, frame: WalFrame) -> StrataDb {
     return db
 }
 
-pub fn load_snapshot_buf(db_in: StrataDb, buf: str) -> res[StrataDb, str] {
-    let mut db: StrataDb = db_in
+pub fn load_snapshot_buf(db_in: NcpDb, buf: str) -> res[NcpDb, str] {
+    let mut db: NcpDb = db_in
     let total: i64 = str_len(buf)
     if total == 0 {
         return Ok(db)
@@ -525,7 +525,7 @@ pub fn load_snapshot_buf(db_in: StrataDb, buf: str) -> res[StrataDb, str] {
     return Ok(db)
 }
 
-pub fn strata_open(dir: str) -> res[StrataDb, str]
+pub fn ncp_db_open(dir: str) -> res[NcpDb, str]
     uses [FS.Read, FS.Write, Clock]
 {
     if str_len(dir) == 0 || str_contains(dir, "..") {
@@ -538,13 +538,13 @@ pub fn strata_open(dir: str) -> res[StrataDb, str]
             Err(e) => return Err(str_concat("mkdir failed: ", e)),
         }
     }
-    let mut db: StrataDb = strata_empty_db(dir)
+    let mut db: NcpDb = ncp_db_empty_db(dir)
 
     if fs_exists(db.snap_path) {
         let sraw: res[str, str] = fs_read(db.snap_path)
         match sraw {
             Ok(sbuf) => {
-                let loaded: res[StrataDb, str] = load_snapshot_buf(db, sbuf)
+                let loaded: res[NcpDb, str] = load_snapshot_buf(db, sbuf)
                 match loaded {
                     Ok(next_db) => { db = next_db }
                     Err(e) => return Err(e),
@@ -592,10 +592,10 @@ pub fn strata_open(dir: str) -> res[StrataDb, str]
     return Ok(db)
 }
 
-pub fn repair_torn_tail_if_needed(db_in: StrataDb) -> res[StrataDb, str]
+pub fn repair_torn_tail_if_needed(db_in: NcpDb) -> res[NcpDb, str]
     uses [FS.Read, FS.Write]
 {
-    let mut db: StrataDb = db_in
+    let mut db: NcpDb = db_in
     if !db.torn_tail {
         return Ok(db)
     }
@@ -618,16 +618,16 @@ pub fn repair_torn_tail_if_needed(db_in: StrataDb) -> res[StrataDb, str]
 }
 
 pub fn append_op(
-    db_in: StrataDb,
+    db_in: NcpDb,
     op: str,
     tenant: str,
     key: str,
     value: str,
     ttl_ms: i64
-) -> res[StrataDb, str]
+) -> res[NcpDb, str]
     uses [FS.Read, FS.Write, Clock]
 {
-    let mut db: StrataDb = db_in
+    let mut db: NcpDb = db_in
     let mut t: str = str_trim(tenant)
     if str_len(t) == 0 { t = "default" }
     if !is_safe_ident(t) {
@@ -637,7 +637,7 @@ pub fn append_op(
         return Err("empty key")
     }
 
-    let rep: res[StrataDb, str] = repair_torn_tail_if_needed(db)
+    let rep: res[NcpDb, str] = repair_torn_tail_if_needed(db)
     match rep {
         Ok(clean_db) => { db = clean_db }
         Err(e) => return Err(e),
@@ -663,22 +663,22 @@ pub fn append_op(
 
 // --- KV + TTL API -----------------------------------------------------------
 
-pub fn strata_put(db: StrataDb, tenant: str, key: str, value: str, ttl_ms: i64) -> res[StrataDb, str]
+pub fn ncp_db_put(db: NcpDb, tenant: str, key: str, value: str, ttl_ms: i64) -> res[NcpDb, str]
     uses [FS.Read, FS.Write, Clock]
 {
     return append_op(db, "PUT", tenant, key, value, ttl_ms)
 }
 
-pub fn strata_del(db: StrataDb, tenant: str, key: str) -> res[StrataDb, str]
+pub fn ncp_db_del(db: NcpDb, tenant: str, key: str) -> res[NcpDb, str]
     uses [FS.Read, FS.Write, Clock]
 {
     return append_op(db, "DEL", tenant, key, "", 0)
 }
 
-pub fn strata_get(db: StrataDb, tenant: str, key: str) -> opt[str]
+pub fn ncp_db_get(db: NcpDb, tenant: str, key: str) -> opt[str]
     uses [Clock]
 {
-    let full_key: str = strata_scoped_key(tenant, key)
+    let full_key: str = ncp_db_scoped_key(tenant, key)
     if !reflex_filter_should_probe_disk(db.key_filter, full_key) {
         return None
     }
@@ -690,11 +690,11 @@ pub fn strata_get(db: StrataDb, tenant: str, key: str) -> opt[str]
     return db.entries.get(full_key)
 }
 
-pub fn strata_scan_paged_json(db: StrataDb, tenant: str, prefix: str, limit: i64, offset: i64) -> str
+pub fn ncp_db_scan_paged_json(db: NcpDb, tenant: str, prefix: str, limit: i64, offset: i64) -> str
     uses [Clock]
 {
-    let scope_prefix: str = strata_scoped_key(tenant, prefix)
-    let scope_base: str = strata_scoped_key(tenant, "")
+    let scope_prefix: str = ncp_db_scoped_key(tenant, prefix)
+    let scope_base: str = ncp_db_scoped_key(tenant, "")
     let base_len: i64 = str_len(scope_base)
     let now_ms: i64 = clock_now_ms()
     let total: i64 = db.keys_vec.len()
@@ -736,8 +736,8 @@ pub fn strata_scan_paged_json(db: StrataDb, tenant: str, prefix: str, limit: i64
 
 // --- MVCC Time-Travel Queries -----------------------------------------------
 
-pub fn strata_get_as_of(db: StrataDb, tenant: str, key: str, target_seq: i64) -> opt[str] {
-    let full_key: str = strata_scoped_key(tenant, key)
+pub fn ncp_db_get_as_of(db: NcpDb, tenant: str, key: str, target_seq: i64) -> opt[str] {
+    let full_key: str = ncp_db_scoped_key(tenant, key)
     let n: i64 = nl_count(db.history_nl)
     let mut found: bool = false
     let mut latest_val: str = ""
@@ -775,8 +775,8 @@ pub fn strata_get_as_of(db: StrataDb, tenant: str, key: str, target_seq: i64) ->
     return Some(latest_val)
 }
 
-pub fn strata_history_json(db: StrataDb, tenant: str, key: str) -> str {
-    let full_key: str = strata_scoped_key(tenant, key)
+pub fn ncp_db_history_json(db: NcpDb, tenant: str, key: str) -> str {
+    let full_key: str = ncp_db_scoped_key(tenant, key)
     let n: i64 = nl_count(db.history_nl)
     let mut out: str = "["
     let mut emitted: i64 = 0
@@ -821,7 +821,7 @@ pub fn table_row_key(table: str, id: str) -> str {
     return str_concat(str_concat("tbl:", table), str_concat(":", id))
 }
 
-pub fn strata_create_table(db: StrataDb, tenant: str, table: str) -> res[StrataDb, str]
+pub fn ncp_db_create_table(db: NcpDb, tenant: str, table: str) -> res[NcpDb, str]
     uses [FS.Read, FS.Write, Clock]
 {
     if !is_safe_ident(table) {
@@ -830,13 +830,13 @@ pub fn strata_create_table(db: StrataDb, tenant: str, table: str) -> res[StrataD
     return append_op(db, "TBL", tenant, table, "{}", 0)
 }
 
-pub fn strata_create_index(db: StrataDb, tenant: str, table: str, field: str) -> res[StrataDb, str]
+pub fn ncp_db_create_index(db: NcpDb, tenant: str, table: str, field: str) -> res[NcpDb, str]
     uses [FS.Read, FS.Write, Clock]
 {
     if !is_safe_ident(table) || !is_safe_ident(field) {
         return Err("invalid table or field name")
     }
-    let full_tbl: str = strata_scoped_key(tenant, table)
+    let full_tbl: str = ncp_db_scoped_key(tenant, table)
     if !nl_contains(db.tables_nl, full_tbl) {
         return Err(str_concat("table does not exist: ", table))
     }
@@ -844,15 +844,15 @@ pub fn strata_create_index(db: StrataDb, tenant: str, table: str, field: str) ->
     return append_op(db, "IDX", tenant, spec, "eq", 0)
 }
 
-pub fn strata_drop_index(db: StrataDb, tenant: str, table: str, field: str) -> res[StrataDb, str]
+pub fn ncp_db_drop_index(db: NcpDb, tenant: str, table: str, field: str) -> res[NcpDb, str]
     uses [FS.Read, FS.Write, Clock]
 {
     let spec: str = idx_spec_name(table, field)
     return append_op(db, "IDROP", tenant, spec, "", 0)
 }
 
-pub fn strata_list_indexes_json(db: StrataDb, tenant: str) -> str {
-    let scope_base: str = strata_scoped_key(tenant, "")
+pub fn ncp_db_list_indexes_json(db: NcpDb, tenant: str) -> str {
+    let scope_base: str = ncp_db_scoped_key(tenant, "")
     let blen: i64 = str_len(scope_base)
     let total: i64 = nl_count(db.indexes_nl)
     let mut out: str = "["
@@ -871,7 +871,7 @@ pub fn strata_list_indexes_json(db: StrataDb, tenant: str) -> str {
     return str_concat(out, "]")
 }
 
-pub fn strata_table_insert(db: StrataDb, tenant: str, table: str, id: str, json_doc: str) -> res[StrataDb, str]
+pub fn ncp_db_table_insert(db: NcpDb, tenant: str, table: str, id: str, json_doc: str) -> res[NcpDb, str]
     uses [FS.Read, FS.Write, Clock]
 {
     if !is_safe_ident(table) || !is_safe_ident(id) {
@@ -880,25 +880,25 @@ pub fn strata_table_insert(db: StrataDb, tenant: str, table: str, id: str, json_
     if !json_is_valid(json_doc) {
         return Err("row value must be valid JSON")
     }
-    let full_tbl: str = strata_scoped_key(tenant, table)
+    let full_tbl: str = ncp_db_scoped_key(tenant, table)
     if !nl_contains(db.tables_nl, full_tbl) {
         return Err(str_concat("table does not exist: ", table))
     }
-    return strata_put(db, tenant, table_row_key(table, id), json_doc, 0)
+    return ncp_db_put(db, tenant, table_row_key(table, id), json_doc, 0)
 }
 
-pub fn strata_table_delete(db: StrataDb, tenant: str, table: str, id: str) -> res[StrataDb, str]
+pub fn ncp_db_table_delete(db: NcpDb, tenant: str, table: str, id: str) -> res[NcpDb, str]
     uses [FS.Read, FS.Write, Clock]
 {
-    return strata_del(db, tenant, table_row_key(table, id))
+    return ncp_db_del(db, tenant, table_row_key(table, id))
 }
 
 pub fn doc_matches_where(doc: str, where_field: str, where_op: str, where_val: str) -> bool {
     if str_len(where_field) == 0 {
         return true
     }
-    let f_str: str = json_get_str(doc, where_field).unwrap_or("__STRATA_MISS__")
-    if !str_eq(f_str, "__STRATA_MISS__") {
+    let f_str: str = json_get_str(doc, where_field).unwrap_or("__NCP_DB_MISS__")
+    if !str_eq(f_str, "__NCP_DB_MISS__") {
         if str_eq(where_op, "=") { return str_eq(f_str, where_val) }
         if str_eq(where_op, "!=") { return !str_eq(f_str, where_val) }
         return false
@@ -918,14 +918,14 @@ pub fn doc_matches_where(doc: str, where_field: str, where_op: str, where_val: s
 }
 
 pub struct SelectOutcome {
-    db: StrataDb,
+    db: NcpDb,
     rows_json: str,
     used_index: bool,
     count: i64,
 }
 
-pub fn strata_table_select_op(
-    db_in: StrataDb,
+pub fn ncp_db_table_select_op(
+    db_in: NcpDb,
     tenant: str,
     table: str,
     where_field: str,
@@ -936,14 +936,14 @@ pub fn strata_table_select_op(
 ) -> SelectOutcome
     uses [Clock]
 {
-    let mut db: StrataDb = db_in
+    let mut db: NcpDb = db_in
     let now_ms: i64 = clock_now_ms()
     let mut out: str = "["
     let mut seen: i64 = 0
     let mut emitted: i64 = 0
 
     // Fast path: use O(1) secondary index when `WHERE field = val` matches an active index.
-    let spec: str = strata_scoped_key(tenant, idx_spec_name(table, where_field))
+    let spec: str = ncp_db_scoped_key(tenant, idx_spec_name(table, where_field))
     if str_len(where_field) > 0 && str_eq(where_op, "=") && db.index_set.has(spec) {
         let bk: str = idx_bucket_key(tenant, table, where_field, where_val)
         let bucket: str = db.sec_index.get(bk).unwrap_or("")
@@ -955,7 +955,7 @@ pub fn strata_table_select_op(
                 bi = bn
             } else {
                 let row_id: str = nl_at(bucket, bi)
-                let fk: str = strata_scoped_key(tenant, table_row_key(table, row_id))
+                let fk: str = ncp_db_scoped_key(tenant, table_row_key(table, row_id))
                 let exp_ms: i64 = db.expiries.get(fk).unwrap_or(0)
                 if exp_ms == 0 || now_ms < exp_ms {
                     let doc: str = db.entries.get(fk).unwrap_or("{}")
@@ -984,7 +984,7 @@ pub fn strata_table_select_op(
 
     // Full table scan fallback (supports range comparisons `>`, `<`, `>=`, `<=`, `!=`).
     let row_prefix: str = str_concat(str_concat("tbl:", table), ":")
-    let scope_prefix: str = strata_scoped_key(tenant, row_prefix)
+    let scope_prefix: str = ncp_db_scoped_key(tenant, row_prefix)
     let prefix_len: i64 = str_len(scope_prefix)
     let total: i64 = db.keys_vec.len()
     let mut i: i64 = 0
@@ -1023,13 +1023,13 @@ pub fn strata_table_select_op(
 
 // --- Dense Vector Index (AI-Native) -----------------------------------------
 
-pub fn strata_vec_put(
-    db: StrataDb,
+pub fn ncp_db_vec_put(
+    db: NcpDb,
     tenant: str,
     id: str,
     vec_csv: str,
     meta_json: str
-) -> res[StrataDb, str]
+) -> res[NcpDb, str]
     uses [FS.Read, FS.Write, Clock]
 {
     if !is_safe_ident(id) {
@@ -1046,15 +1046,15 @@ pub fn strata_vec_put(
     return append_op(db, "VEC", tenant, id, packed, 0)
 }
 
-pub fn strata_vec_search_filtered_json(
-    db: StrataDb,
+pub fn ncp_db_vec_search_filtered_json(
+    db: NcpDb,
     tenant: str,
     query_csv: str,
     top_k: i64,
     filter_field: str,
     filter_val: str
 ) -> str {
-    let scope_base: str = strata_scoped_key(tenant, "")
+    let scope_base: str = ncp_db_scoped_key(tenant, "")
     let base_len: i64 = str_len(scope_base)
     let total: i64 = db.vec_ids_vec.len()
     let mut scoped_ids: vec[str] = vec[str]()
@@ -1076,19 +1076,19 @@ pub fn strata_vec_search_filtered_json(
     return vec_search_top_k_cached_json(query_csv, scoped_ids, scoped_cache, scoped_vecs, top_k, filter_field, filter_val)
 }
 
-pub fn strata_vec_search_json(db: StrataDb, tenant: str, query_csv: str, top_k: i64) -> str {
-    return strata_vec_search_filtered_json(db, tenant, query_csv, top_k, "", "")
+pub fn ncp_db_vec_search_json(db: NcpDb, tenant: str, query_csv: str, top_k: i64) -> str {
+    return ncp_db_vec_search_filtered_json(db, tenant, query_csv, top_k, "", "")
 }
 
 // --- Compile-Time Linear ACID Transactions (Atomic Group-Commit) ------------
 
-pub fn strata_tx_begin(tenant: str) -> TxLease {
+pub fn ncp_db_tx_begin(tenant: str) -> TxLease {
     let mut t: str = str_trim(tenant)
     if str_len(t) == 0 { t = "default" }
     return TxLease { payload: str_concat("TX|", t) }
 }
 
-pub fn strata_tx_put(tx: TxLease, key: str, value: str, ttl_ms: i64) -> TxLease {
+pub fn ncp_db_tx_put(tx: TxLease, key: str, value: str, ttl_ms: i64) -> TxLease {
     let cur: str = tx.payload
     let mut line: str = "PUT|"
     line = str_concat(line, i64_to_str(str_len(key)))
@@ -1103,7 +1103,7 @@ pub fn strata_tx_put(tx: TxLease, key: str, value: str, ttl_ms: i64) -> TxLease 
     return TxLease { payload: nl_append(cur, line) }
 }
 
-pub fn strata_tx_del(tx: TxLease, key: str) -> TxLease {
+pub fn ncp_db_tx_del(tx: TxLease, key: str) -> TxLease {
     let cur: str = tx.payload
     let mut line: str = "DEL|"
     line = str_concat(line, i64_to_str(str_len(key)))
@@ -1113,17 +1113,17 @@ pub fn strata_tx_del(tx: TxLease, key: str) -> TxLease {
     return TxLease { payload: nl_append(cur, line) }
 }
 
-pub fn strata_tx_rollback(tx: TxLease) -> bool {
+pub fn ncp_db_tx_rollback(tx: TxLease) -> bool {
     let discarded: str = tx.payload
     return str_starts_with(discarded, "TX|")
 }
 
 // Encodes all operations in the transaction into ONE concatenated WAL buffer
 // and flushes them in a single atomic `fs_append` call (single-fsync group commit).
-pub fn strata_tx_commit(db_in: StrataDb, tx: TxLease) -> res[StrataDb, str]
+pub fn ncp_db_tx_commit(db_in: NcpDb, tx: TxLease) -> res[NcpDb, str]
     uses [FS.Read, FS.Write, Clock]
 {
-    let mut db: StrataDb = db_in
+    let mut db: NcpDb = db_in
     let raw: str = tx.payload
     let lines: i64 = nl_count(raw)
     if lines == 0 {
@@ -1141,7 +1141,7 @@ pub fn strata_tx_commit(db_in: StrataDb, tx: TxLease) -> res[StrataDb, str]
         return Ok(db)
     }
 
-    let rep: res[StrataDb, str] = repair_torn_tail_if_needed(db)
+    let rep: res[NcpDb, str] = repair_torn_tail_if_needed(db)
     match rep {
         Ok(clean_db) => { db = clean_db }
         Err(e) => return Err(e),
@@ -1202,24 +1202,24 @@ pub fn strata_tx_commit(db_in: StrataDb, tx: TxLease) -> res[StrataDb, str]
 
 // --- Merkle Verification, Export & Atomic Compaction ------------------------
 
-pub fn strata_merkle_root_of(db: StrataDb) -> str {
+pub fn ncp_db_merkle_root_of(db: NcpDb) -> str {
     if str_len(db.leaves_nl) == 0 {
         return db.base_root
     }
-    return strata_merkle_root(db.leaves_nl)
+    return ncp_db_merkle_root(db.leaves_nl)
 }
 
-pub fn strata_proof_for_seq(db: StrataDb, seq: i64) -> str {
+pub fn ncp_db_proof_for_seq(db: NcpDb, seq: i64) -> str {
     let idx: i64 = seq - db.base_seq - 1
-    return strata_merkle_proof(db.leaves_nl, idx)
+    return ncp_db_merkle_proof(db.leaves_nl, idx)
 }
 
-pub fn strata_export_json(db: StrataDb, tenant: str) -> str
+pub fn ncp_db_export_json(db: NcpDb, tenant: str) -> str
     uses [Clock]
 {
-    let items: str = strata_scan_paged_json(db, tenant, "", 0, 0)
-    let idxs: str = strata_list_indexes_json(db, tenant)
-    let st: DbStats = strata_stats(db)
+    let items: str = ncp_db_scan_paged_json(db, tenant, "", 0, 0)
+    let idxs: str = ncp_db_list_indexes_json(db, tenant)
+    let st: DbStats = ncp_db_stats(db)
     let mut j: str = "{\"ok\":true,\"tenant\":"
     j = str_concat(j, json_quote(tenant))
     j = str_concat(j, ",\"seq\":")
@@ -1234,7 +1234,7 @@ pub fn strata_export_json(db: StrataDb, tenant: str) -> str
     return j
 }
 
-pub fn strata_verify_on_disk(db: StrataDb) -> VerifyResult
+pub fn ncp_db_verify_on_disk(db: NcpDb) -> VerifyResult
     uses [FS.Read]
 {
     if !fs_exists(db.wal_path) {
@@ -1260,7 +1260,7 @@ pub fn strata_verify_on_disk(db: StrataDb) -> VerifyResult
                     return VerifyResult {
                         ok: false,
                         checked_frames: checked,
-                        merkle_root: strata_zero_hash(),
+                        merkle_root: ncp_db_zero_hash(),
                         err: "tampered or corrupted WAL frame detected",
                     }
                 }
@@ -1269,7 +1269,7 @@ pub fn strata_verify_on_disk(db: StrataDb) -> VerifyResult
                     return VerifyResult {
                         ok: false,
                         checked_frames: checked,
-                        merkle_root: strata_zero_hash(),
+                        merkle_root: ncp_db_zero_hash(),
                         err: "sequence gap detected in WAL",
                     }
                 }
@@ -1277,7 +1277,7 @@ pub fn strata_verify_on_disk(db: StrataDb) -> VerifyResult
                     return VerifyResult {
                         ok: false,
                         checked_frames: checked,
-                        merkle_root: strata_zero_hash(),
+                        merkle_root: ncp_db_zero_hash(),
                         err: "broken BLAKE2b hash chain in WAL",
                     }
                 }
@@ -1287,7 +1287,7 @@ pub fn strata_verify_on_disk(db: StrataDb) -> VerifyResult
                 checked = checked + 1
                 pos = f.end_pos
             }
-            let root: str = strata_merkle_root(leaves)
+            let root: str = ncp_db_merkle_root(leaves)
             return VerifyResult {
                 ok: true,
                 checked_frames: checked,
@@ -1299,20 +1299,20 @@ pub fn strata_verify_on_disk(db: StrataDb) -> VerifyResult
             return VerifyResult {
                 ok: false,
                 checked_frames: 0,
-                merkle_root: strata_zero_hash(),
+                merkle_root: ncp_db_zero_hash(),
                 err: e,
             }
         }
     }
-    return VerifyResult { ok: false, checked_frames: 0, merkle_root: strata_zero_hash(), err: "unreachable" }
+    return VerifyResult { ok: false, checked_frames: 0, merkle_root: ncp_db_zero_hash(), err: "unreachable" }
 }
 
-pub fn strata_compact(db_in: StrataDb) -> res[StrataDb, str]
+pub fn ncp_db_compact(db_in: NcpDb) -> res[NcpDb, str]
     uses [FS.Read, FS.Write, Clock]
 {
-    let mut db: StrataDb = db_in
+    let mut db: NcpDb = db_in
     let now_ms: i64 = clock_now_ms()
-    let root: str = strata_merkle_root_of(db)
+    let root: str = ncp_db_merkle_root_of(db)
     let mut body: str = ""
     let mut count: i64 = 0
 
@@ -1379,7 +1379,7 @@ pub fn strata_compact(db_in: StrataDb) -> res[StrataDb, str]
     return Ok(db)
 }
 
-pub fn strata_stats(db: StrataDb) -> DbStats {
+pub fn ncp_db_stats(db: NcpDb) -> DbStats {
     return DbStats {
         seq: db.seq,
         live_keys: nl_count(db.keys_nl),
@@ -1388,17 +1388,17 @@ pub fn strata_stats(db: StrataDb) -> DbStats {
         indexes_count: nl_count(db.indexes_nl),
         index_hits: db.index_hits,
         vectors_count: nl_count(db.vec_ids_nl),
-        merkle_root: strata_merkle_root_of(db),
+        merkle_root: ncp_db_merkle_root_of(db),
         torn_tail_repaired: db.torn_tail,
     }
 }
 
 
-pub fn strata_batch_put_bench(db_in: StrataDb, tenant: str, count: i64) -> res[StrataDb, str]
+pub fn ncp_db_batch_put_bench(db_in: NcpDb, tenant: str, count: i64) -> res[NcpDb, str]
     uses [FS.Read, FS.Write, Clock]
 {
-    let mut db: StrataDb = db_in
-    let rep: res[StrataDb, str] = repair_torn_tail_if_needed(db)
+    let mut db: NcpDb = db_in
+    let rep: res[NcpDb, str] = repair_torn_tail_if_needed(db)
     match rep {
         Ok(clean_db) => { db = clean_db }
         Err(e) => return Err(e),
@@ -1410,7 +1410,7 @@ pub fn strata_batch_put_bench(db_in: StrataDb, tenant: str, count: i64) -> res[S
     let mut i: i64 = 0
     while i < count {
         let k: str = str_concat("bench:k:", i64_to_str(i))
-        let v: str = str_concat("{\"i\":", str_concat(i64_to_str(i), ",\"engine\":\"strata\"}"))
+        let v: str = str_concat("{\"i\":", str_concat(i64_to_str(i), ",\"engine\":\"ncp-db\"}"))
         cur_seq = cur_seq + 1
         let frame_str: str = wal_encode_frame(cur_seq, now_ms, "PUT", tenant, k, v, 0, cur_prev)
         let dec: WalDecodeResult = wal_decode_frame(frame_str, 0)
@@ -1445,26 +1445,26 @@ pub fn strata_batch_put_bench(db_in: StrataDb, tenant: str, count: i64) -> res[S
 // ============================================================================
 
 pub struct GcResult {
-    db: StrataDb,
+    db: NcpDb,
     evicted: i64,
     err: str,
 }
 
 pub struct ApplyWalResult {
     ok: bool,
-    db: StrataDb,
+    db: NcpDb,
     applied: i64,
     err: str,
 }
 
 pub struct ImportResult {
     ok: bool,
-    db: StrataDb,
+    db: NcpDb,
     imported: i64,
     err: str,
 }
 
-pub fn strata_export_seal(tenant: str, seq: i64, merkle_root: str, items_json: str) -> str {
+pub fn ncp_db_export_seal(tenant: str, seq: i64, merkle_root: str, items_json: str) -> str {
     let mut payload: str = "STR1EXP|"
     payload = str_concat(payload, tenant)
     payload = str_concat(payload, "|")
@@ -1473,10 +1473,10 @@ pub fn strata_export_seal(tenant: str, seq: i64, merkle_root: str, items_json: s
     payload = str_concat(payload, merkle_root)
     payload = str_concat(payload, "|")
     payload = str_concat(payload, items_json)
-    return strata_blake2b_hex(payload)
+    return ncp_db_blake2b_hex(payload)
 }
 
-pub fn strata_replicate_since_json(db: StrataDb, since_seq: i64) -> str
+pub fn ncp_db_replicate_since_json(db: NcpDb, since_seq: i64) -> str
     uses [FS.Read]
 {
     let mut out_raw: str = ""
@@ -1508,7 +1508,7 @@ pub fn strata_replicate_since_json(db: StrataDb, since_seq: i64) -> str
             Err(_) => {}
         }
     }
-    let root: str = strata_merkle_root_of(db)
+    let root: str = ncp_db_merkle_root_of(db)
     let mut j: str = "{\"ok\":true,\"since_seq\":"
     j = str_concat(j, i64_to_str(since_seq))
     j = str_concat(j, ",\"next_seq\":")
@@ -1523,7 +1523,7 @@ pub fn strata_replicate_since_json(db: StrataDb, since_seq: i64) -> str
     return j
 }
 
-pub fn strata_replicate_raw_since(db: StrataDb, since_seq: i64) -> str
+pub fn ncp_db_replicate_raw_since(db: NcpDb, since_seq: i64) -> str
     uses [FS.Read]
 {
     let mut out_raw: str = ""
@@ -1555,16 +1555,16 @@ pub fn strata_replicate_raw_since(db: StrataDb, since_seq: i64) -> str
 
 // Verifies every incoming replication frame's BLAKE2b-256 leaf digest, monotonic
 // sequence, and prev_hex chain BEFORE appending atomically to disk.
-pub fn strata_apply_wal_chunk(db_in: StrataDb, wal_chunk: str) -> ApplyWalResult
+pub fn ncp_db_apply_wal_chunk(db_in: NcpDb, wal_chunk: str) -> ApplyWalResult
     uses [FS.Read, FS.Write]
 {
-    let mut db: StrataDb = db_in
+    let mut db: NcpDb = db_in
     let clen: i64 = str_len(wal_chunk)
     if clen == 0 {
         return ApplyWalResult { ok: true, db: db, applied: 0, err: "" }
     }
 
-    let rep: res[StrataDb, str] = repair_torn_tail_if_needed(db)
+    let rep: res[NcpDb, str] = repair_torn_tail_if_needed(db)
     match rep {
         Ok(clean_db) => { db = clean_db }
         Err(e) => return ApplyWalResult { ok: false, db: db, applied: 0, err: e },
@@ -1613,10 +1613,10 @@ pub fn strata_apply_wal_chunk(db_in: StrataDb, wal_chunk: str) -> ApplyWalResult
 }
 
 // Actively sweeps expired TTL keys and writes durable DEL tombstones in ONE fsync.
-pub fn strata_gc_ttl(db_in: StrataDb) -> GcResult
+pub fn ncp_db_gc_ttl(db_in: NcpDb) -> GcResult
     uses [FS.Read, FS.Write, Clock]
 {
-    let mut db: StrataDb = db_in
+    let mut db: NcpDb = db_in
     let now_ms: i64 = clock_now_ms()
     let total: i64 = nl_count(db.keys_nl)
     let mut cur_seq: i64 = db.seq
@@ -1665,10 +1665,10 @@ pub fn strata_gc_ttl(db_in: StrataDb) -> GcResult
 }
 
 // Restores KV entries from a JSON backup produced by `EXPORT` in a single atomic batch WAL write.
-pub fn strata_import_json(db_in: StrataDb, tenant_override: str, bundle_json: str) -> ImportResult
+pub fn ncp_db_import_json(db_in: NcpDb, tenant_override: str, bundle_json: str) -> ImportResult
     uses [FS.Read, FS.Write, Clock]
 {
-    let mut db: StrataDb = db_in
+    let mut db: NcpDb = db_in
     if !json_is_valid(bundle_json) {
         return ImportResult { ok: false, db: db, imported: 0, err: "invalid JSON backup bundle" }
     }
@@ -1682,7 +1682,7 @@ pub fn strata_import_json(db_in: StrataDb, tenant_override: str, bundle_json: st
     if n <= 0 {
         return ImportResult { ok: true, db: db, imported: 0, err: "" }
     }
-    let rep: res[StrataDb, str] = repair_torn_tail_if_needed(db)
+    let rep: res[NcpDb, str] = repair_torn_tail_if_needed(db)
     match rep {
         Ok(clean_db) => { db = clean_db }
         Err(e) => return ImportResult { ok: false, db: db, imported: 0, err: e },
@@ -1740,35 +1740,35 @@ pub fn strata_import_json(db_in: StrataDb, tenant_override: str, bundle_json: st
 
 // Encrypts `plaintext` with XChaCha20-Poly1305 + Keyed BLAKE2b-256 MAC bound to
 // (tenant, key, seq) BEFORE writing to WAL/snapshot. On-disk storage sees only `ENC1|...`.
-pub fn strata_put_encrypted(
-    db: StrataDb,
+pub fn ncp_db_put_encrypted(
+    db: NcpDb,
     key: secret[bytes[32]],
     tenant: str,
     entry_key: str,
     plaintext: str,
     ttl_ms: i64
-) -> res[StrataDb, str]
+) -> res[NcpDb, str]
     uses [FS.Read, FS.Write, Clock]
 {
     let next_seq: i64 = db.seq + 1
-    let envelope: str = strata_aead_seal(key, next_seq, tenant, entry_key, db.dir, plaintext)
-    return strata_put(db, tenant, entry_key, envelope, ttl_ms)
+    let envelope: str = ncp_db_aead_seal(key, next_seq, tenant, entry_key, db.dir, plaintext)
+    return ncp_db_put(db, tenant, entry_key, envelope, ttl_ms)
 }
 
 // Reads and decrypts an entry, verifying Keyed BLAKE2b-256 MAC in constant time first.
-pub fn strata_get_decrypted(
-    db: StrataDb,
+pub fn ncp_db_get_decrypted(
+    db: NcpDb,
     key: secret[bytes[32]],
     tenant: str,
     entry_key: str
 ) -> res[opt[str], str]
     uses [Clock]
 {
-    let raw_opt: opt[str] = strata_get(db, tenant, entry_key)
+    let raw_opt: opt[str] = ncp_db_get(db, tenant, entry_key)
     match raw_opt {
         None => return Ok(None),
         Some(stored) => {
-            let dec: res[str, str] = strata_aead_open(key, tenant, entry_key, stored)
+            let dec: res[str, str] = ncp_db_aead_open(key, tenant, entry_key, stored)
             match dec {
                 Ok(pt) => return Ok(Some(pt)),
                 Err(e) => return Err(e),
@@ -1779,29 +1779,29 @@ pub fn strata_get_decrypted(
 }
 
 // Computes a Keyed BLAKE2b-256 authentication tag over the active Merkle root + seq.
-pub fn strata_keyed_root_tag(db: StrataDb, key: secret[bytes[32]]) -> str {
-    let mat: str = str_concat(str_concat("STR1ROOT|", i64_to_str(db.seq)), str_concat("|", strata_merkle_root_of(db)))
-    return strata_keyed_blake2b_tag(key, mat)
+pub fn ncp_db_keyed_root_tag(db: NcpDb, key: secret[bytes[32]]) -> str {
+    let mat: str = str_concat(str_concat("STR1ROOT|", i64_to_str(db.seq)), str_concat("|", ncp_db_merkle_root_of(db)))
+    return ncp_db_keyed_blake2b_tag(key, mat)
 }
 
-pub fn strata_table_exists(db: StrataDb, tenant: str, table: str) -> bool {
-    return db.table_set.has(strata_scoped_key(tenant, table))
+pub fn ncp_db_table_exists(db: NcpDb, tenant: str, table: str) -> bool {
+    return db.table_set.has(ncp_db_scoped_key(tenant, table))
 }
 
-pub fn strata_drop_table(db: StrataDb, tenant: str, table: str) -> res[StrataDb, str]
+pub fn ncp_db_drop_table(db: NcpDb, tenant: str, table: str) -> res[NcpDb, str]
     uses [FS.Read, FS.Write, Clock]
 {
     if !is_safe_ident(table) {
         return Err("invalid table name")
     }
-    let full_tbl: str = strata_scoped_key(tenant, table)
+    let full_tbl: str = ncp_db_scoped_key(tenant, table)
     if !db.table_set.has(full_tbl) {
         return Err(str_concat("table does not exist: ", table))
     }
     return append_op(db, "TDROP", tenant, table, "", 0)
 }
 
-pub fn strata_update_doc(db: StrataDb, tenant: str, table: str, id: str, new_doc_json: str) -> res[StrataDb, str]
+pub fn ncp_db_update_doc(db: NcpDb, tenant: str, table: str, id: str, new_doc_json: str) -> res[NcpDb, str]
     uses [FS.Read, FS.Write, Clock]
 {
     if !is_safe_ident(table) || !is_safe_ident(id) {
@@ -1810,14 +1810,14 @@ pub fn strata_update_doc(db: StrataDb, tenant: str, table: str, id: str, new_doc
     if !json_is_valid(new_doc_json) {
         return Err("updated row value must be valid JSON")
     }
-    if !db.table_set.has(strata_scoped_key(tenant, table)) {
+    if !db.table_set.has(ncp_db_scoped_key(tenant, table)) {
         return Err(str_concat("table does not exist: ", table))
     }
-    return strata_put(db, tenant, table_row_key(table, id), new_doc_json, 0)
+    return ncp_db_put(db, tenant, table_row_key(table, id), new_doc_json, 0)
 }
 
-pub fn strata_table_matching_ids(
-    db: StrataDb,
+pub fn ncp_db_table_matching_ids(
+    db: NcpDb,
     tenant: str,
     table: str,
     where_field: str,
@@ -1830,7 +1830,7 @@ pub fn strata_table_matching_ids(
     let now_ms: i64 = clock_now_ms()
     if str_len(where_field) > 0 && str_eq(where_op, "=") && (str_eq(where_field, "id") || str_eq(where_field, "ID")) {
         let rk: str = table_row_key(table, where_val)
-        let got: opt[str] = strata_get(db, tenant, rk)
+        let got: opt[str] = ncp_db_get(db, tenant, rk)
         match got {
             Some(_doc) => {
                 ids.push(where_val)
@@ -1839,7 +1839,7 @@ pub fn strata_table_matching_ids(
         }
         return ids
     }
-    let row_prefix: str = strata_scoped_key(tenant, str_concat(str_concat("tbl:", table), ":"))
+    let row_prefix: str = ncp_db_scoped_key(tenant, str_concat(str_concat("tbl:", table), ":"))
     let plen: i64 = str_len(row_prefix)
     let total: i64 = db.keys_vec.len()
     let mut i: i64 = 0

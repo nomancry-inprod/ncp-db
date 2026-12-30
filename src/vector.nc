@@ -246,8 +246,8 @@ pub fn vec_meta_matches(meta_json: str, filter_field: str, filter_val: str) -> b
     if str_len(filter_field) == 0 {
         return true
     }
-    let f_str: str = json_get_str(meta_json, filter_field).unwrap_or("__STRATA_MISS__")
-    if !str_eq(f_str, "__STRATA_MISS__") {
+    let f_str: str = json_get_str(meta_json, filter_field).unwrap_or("__NCP_DB_MISS__")
+    if !str_eq(f_str, "__NCP_DB_MISS__") {
         return str_eq(f_str, filter_val)
     }
     let f_i64: i64 = json_get_i64(meta_json, filter_field).unwrap_or(-9223372036854775807)

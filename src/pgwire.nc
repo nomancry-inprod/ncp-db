@@ -5,7 +5,7 @@ import merkle
 import engine
 import sql
 
-// Native Pure-NC PostgreSQL Wire Protocol v3 Server (Phase 7 — Strata v0.9.0).
+// Native Pure-NC PostgreSQL Wire Protocol v3 Server (Phase 7 — ncp-db v0.9.0).
 // Uses binary-safe `tcp_read_exact_hex` and `tcp_write_hex` (`uses [Net.Listen]`).
 // Zero external dependencies; NO Python bridge required for DBeaver / psql / TablePlus.
 
@@ -149,7 +149,7 @@ fn pg_send_cmd_complete(fd: i64, cmd: str, count: i64, timeout_ms: i64) -> res[i
         tag = str_concat("INSERT 0 ", i64_to_str(count))
     } else if str_eq(cmd, "UPDATE") || str_eq(cmd, "DELETE") {
         tag = str_concat(str_concat(cmd, " "), i64_to_str(count))
-    } else if str_eq(cmd, "SELECT") || str_eq(cmd, "SHOW") || str_eq(cmd, "STRATAQL") {
+    } else if str_eq(cmd, "SELECT") || str_eq(cmd, "SHOW") || str_eq(cmd, "NCPDBQL") {
         tag = str_concat("SELECT ", i64_to_str(count))
     }
     let pl: str = str_concat(pg_ascii_hex(tag), "00")
@@ -168,7 +168,7 @@ pub fn pg_extract_startup_db(body_hex: str) -> str {
         let vl: i64 = str_len(v)
         pos = pos + vl + 1
         if str_eq(k, "database") {
-            if str_len(v) == 0 || str_eq(v, "strata") { return "default" }
+            if str_len(v) == 0 || str_eq(v, "ncp-db") { return "default" }
             return v
         }
     }
@@ -312,7 +312,7 @@ fn pg_emit_sql_result(fd: i64, res_json: str, ok_status: i64, timeout_ms: i64) -
         return pg_send_frame(fd, "49", "", timeout_ms)
     }
     let count: i64 = pg_json_extract_i64_field(res_json, "row_count")
-    if str_eq(cmd, "SELECT") || str_eq(cmd, "SHOW") || str_eq(cmd, "STRATAQL") {
+    if str_eq(cmd, "SELECT") || str_eq(cmd, "SHOW") || str_eq(cmd, "NCPDBQL") {
         let cols_j: str = pg_json_extract_array(res_json, "columns")
         let rows_j: str = pg_json_extract_array(res_json, "rows")
         if json_array_len(cols_j).unwrap_or(0) > 0 {
@@ -540,7 +540,7 @@ fn pg_emit_rows_only(fd: i64, res_json: str, ok_status: i64, timeout_ms: i64) ->
         return pg_send_frame(fd, "49", "", timeout_ms)
     }
     let count: i64 = pg_json_extract_i64_field(res_json, "row_count")
-    if str_eq(cmd, "SELECT") || str_eq(cmd, "SHOW") || str_eq(cmd, "STRATAQL") {
+    if str_eq(cmd, "SELECT") || str_eq(cmd, "SHOW") || str_eq(cmd, "NCPDBQL") {
         let rows_j: str = pg_json_extract_array(res_json, "rows")
         let n_rows: i64 = json_array_len(rows_j).unwrap_or(0)
         let mut ri: i64 = 0
@@ -553,16 +553,16 @@ fn pg_emit_rows_only(fd: i64, res_json: str, ok_status: i64, timeout_ms: i64) ->
     return pg_send_cmd_complete(fd, cmd, count, timeout_ms)
 }
 
-pub fn strata_pgwire_serve(db_in: StrataDb, host: str, port: i64, max_conns: i64, timeout_ms: i64, auth_token: str) -> res[i64, str]
+pub fn ncp_db_pgwire_serve(db_in: NcpDb, host: str, port: i64, max_conns: i64, timeout_ms: i64, auth_token: str) -> res[i64, str]
     uses [IO, FS.Read, FS.Write, Clock, Net.Listen]
 {
-    let mut db: StrataDb = db_in
+    let mut db: NcpDb = db_in
     let listen_fd: i64 = tcp_listen_addr(host, port)
     if listen_fd < 0 {
         return Err("failed to bind pgwire TCP listener")
     }
     let bound_port: i64 = tcp_listen_port(listen_fd)
-    print(str_concat(str_concat("Strata native pgwire v3 listening on postgresql://", host), str_concat(":", i64_to_str(bound_port))))
+    print(str_concat(str_concat("ncp-db native pgwire v3 listening on postgresql://", host), str_concat(":", i64_to_str(bound_port))))
     let mut served: i64 = 0
     let mut running: bool = true
     while running {
@@ -616,7 +616,7 @@ pub fn strata_pgwire_serve(db_in: StrataDb, host: str, port: i64, max_conns: i64
 
             if authed {
                 let _ok: res[i64, str] = pg_send_frame(cli_fd, "52", "00000000", timeout_ms)
-                let _p1: res[i64, str] = pg_send_param(cli_fd, "server_version", "16.0 (Strata 0.9.0 native NC)", timeout_ms)
+                let _p1: res[i64, str] = pg_send_param(cli_fd, "server_version", "16.0 (ncp-db 0.9.0 native NC)", timeout_ms)
                 let _p2: res[i64, str] = pg_send_param(cli_fd, "server_encoding", "UTF8", timeout_ms)
                 let _p3: res[i64, str] = pg_send_param(cli_fd, "client_encoding", "UTF8", timeout_ms)
                 let _p4: res[i64, str] = pg_send_param(cli_fd, "standard_conforming_strings", "on", timeout_ms)
@@ -798,7 +798,7 @@ pub fn strata_pgwire_serve(db_in: StrataDb, host: str, port: i64, max_conns: i64
                                     ps.set(d_name, res.status)
                                     portal_status = ps
                                     let cmd: str = pg_json_extract_str_field(res.body_json, "command")
-                                    if res.status == 200 && (str_eq(cmd, "SELECT") || str_eq(cmd, "SHOW") || str_eq(cmd, "STRATAQL")) {
+                                    if res.status == 200 && (str_eq(cmd, "SELECT") || str_eq(cmd, "SHOW") || str_eq(cmd, "NCPDBQL")) {
                                         let cols_j: str = pg_json_extract_array(res.body_json, "columns")
                                         if json_array_len(cols_j).unwrap_or(0) > 0 {
                                             let _td: res[i64, str] = pg_send_row_desc(cli_fd, cols_j, timeout_ms)

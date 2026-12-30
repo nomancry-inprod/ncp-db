@@ -15,7 +15,7 @@ pub fn reflex_filter_should_probe_disk(bf: BloomFilter, key: str) -> bool {
 }
 
 @test
-fn test_strata_reflex_bloom_filter() {
+fn test_ncp_db_reflex_bloom_filter() {
     let mut bf: BloomFilter = reflex_filter_new(256)
     bf = reflex_filter_insert(bf, "kv:users:alice")
     bf = reflex_filter_insert(bf, "kv:runs:run-001")

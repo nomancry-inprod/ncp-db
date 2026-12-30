@@ -5,6 +5,6 @@ target/
 *.o
 *.c
 /tmp/
-strata_data/
-*.strata
-strata
+ncp_db_data/
+*.ncpdb
+ncp-db

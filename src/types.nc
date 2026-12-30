@@ -2,10 +2,10 @@ mod types
 
 import nc_reflex
 
-// Core data types and linear transaction lease for Strata.
+// Core data types and linear transaction lease for ncp-db.
 //
 // `TxLease` is a compile-time `linear struct`: every opened transaction MUST
-// be consumed by either `strata_tx_commit` or `strata_tx_rollback`. Dropping an
+// be consumed by either `ncp_db_tx_commit` or `ncp_db_tx_rollback`. Dropping an
 // open transaction or reusing a moved handle is rejected statically by `nc check`.
 
 pub linear struct TxLease {
@@ -57,7 +57,7 @@ pub struct QueryResult {
     err: str,
 }
 
-pub struct StrataDb {
+pub struct NcpDb {
     dir: str,
     wal_path: str,
     snap_path: str,

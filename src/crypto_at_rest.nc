@@ -2,7 +2,7 @@ mod crypto_at_rest
 
 import merkle
 
-// Pure Cryptographic Engine for Strata Encryption-at-Rest (uses []).
+// Pure Cryptographic Engine for ncp-db Encryption-at-Rest (uses []).
 //
 // Combines:
 //   - Key derivation: `crypto_kdf(passphrase, BLAKE2b-derived 16B salt, 32 rounds)`
@@ -65,14 +65,14 @@ pub fn hex_to_bytes24(hex_s: str) -> bytes[24] {
     return out
 }
 
-pub fn strata_derive_key(passphrase: secret[str], salt_label: str) -> secret[bytes[32]] {
+pub fn ncp_db_derive_key(passphrase: secret[str], salt_label: str) -> secret[bytes[32]] {
     let salt_hex: str = crypto_bytes_to_hex(crypto_blake2b(str_concat("STR1KDF|", salt_label)))
     let salt: bytes[16] = hex_to_bytes16(str_slice(salt_hex, 0, 32))
     let rounds: u32 = 32
     return crypto_kdf(passphrase, salt, rounds)
 }
 
-pub fn strata_derive_nonce_hex(seq: i64, tenant: str, key: str, salt_label: str) -> str {
+pub fn ncp_db_derive_nonce_hex(seq: i64, tenant: str, key: str, salt_label: str) -> str {
     let mut mat: str = "STR1NONCE|"
     mat = str_concat(mat, i64_to_str(seq))
     mat = str_concat(mat, "|")
@@ -85,7 +85,7 @@ pub fn strata_derive_nonce_hex(seq: i64, tenant: str, key: str, salt_label: str)
     return str_slice(digest, 0, 48)
 }
 
-pub fn strata_mac_material(tenant: str, key: str, nonce_hex: str, ct_hex: str) -> str {
+pub fn ncp_db_mac_material(tenant: str, key: str, nonce_hex: str, ct_hex: str) -> str {
     let mut m: str = "STR1MAC|"
     m = str_concat(m, tenant)
     m = str_concat(m, "|")
@@ -96,15 +96,15 @@ pub fn strata_mac_material(tenant: str, key: str, nonce_hex: str, ct_hex: str) -
     return str_concat(m, ct_hex)
 }
 
-pub fn strata_keyed_blake2b_tag(key: secret[bytes[32]], message: str) -> str {
+pub fn ncp_db_keyed_blake2b_tag(key: secret[bytes[32]], message: str) -> str {
     return crypto_bytes_to_hex(crypto_blake2b_keyed(key, message))
 }
 
-pub fn strata_is_encrypted_envelope(s: str) -> bool {
+pub fn ncp_db_is_encrypted_envelope(s: str) -> bool {
     return str_starts_with(s, "ENC1|")
 }
 
-pub fn strata_aead_seal(
+pub fn ncp_db_aead_seal(
     key: secret[bytes[32]],
     seq: i64,
     tenant: str,
@@ -112,11 +112,11 @@ pub fn strata_aead_seal(
     salt_label: str,
     plaintext: str
 ) -> str {
-    let nonce_hex: str = strata_derive_nonce_hex(seq, tenant, entry_key, salt_label)
+    let nonce_hex: str = ncp_db_derive_nonce_hex(seq, tenant, entry_key, salt_label)
     let nonce: bytes[24] = hex_to_bytes24(nonce_hex)
     let ct_hex: str = crypto_aead_encrypt(key, nonce, plaintext)
-    let mat: str = strata_mac_material(tenant, entry_key, nonce_hex, ct_hex)
-    let mac_hex: str = str_slice(strata_keyed_blake2b_tag(key, mat), 0, 32)
+    let mat: str = ncp_db_mac_material(tenant, entry_key, nonce_hex, ct_hex)
+    let mac_hex: str = str_slice(ncp_db_keyed_blake2b_tag(key, mat), 0, 32)
     let mut env: str = "ENC1|"
     env = str_concat(env, nonce_hex)
     env = str_concat(env, "|")
@@ -125,13 +125,13 @@ pub fn strata_aead_seal(
     return str_concat(env, mac_hex)
 }
 
-pub fn strata_aead_open(
+pub fn ncp_db_aead_open(
     key: secret[bytes[32]],
     tenant: str,
     entry_key: str,
     stored: str
 ) -> res[str, str] {
-    if !strata_is_encrypted_envelope(stored) {
+    if !ncp_db_is_encrypted_envelope(stored) {
         return Ok(stored)
     }
     let p1: i64 = find_char(stored, "|", 5)
@@ -153,8 +153,8 @@ pub fn strata_aead_open(
     }
 
     // Encrypt-then-MAC: verify keyed BLAKE2b-256 context binding in constant time
-    let mat: str = strata_mac_material(tenant, entry_key, nonce_hex, ct_hex)
-    let expected_mac: str = str_slice(strata_keyed_blake2b_tag(key, mat), 0, 32)
+    let mat: str = ncp_db_mac_material(tenant, entry_key, nonce_hex, ct_hex)
+    let expected_mac: str = str_slice(ncp_db_keyed_blake2b_tag(key, mat), 0, 32)
     if !ct_eq(mac_hex, expected_mac) {
         return Err("authentication failed: wrong key, tampered ciphertext, or context mismatch")
     }

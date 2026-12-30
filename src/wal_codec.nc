@@ -3,7 +3,7 @@ mod wal_codec
 import types
 import merkle
 
-// Pure length-prefixed WAL & Snapshot encoder/decoder for Strata.
+// Pure length-prefixed WAL & Snapshot encoder/decoder for ncp-db.
 // Declares ZERO capabilities (uses []) — safe for fuzzing and formal proofs.
 //
 // WAL frame layout (newline-safe and pipe-safe via byte lengths):
@@ -45,7 +45,7 @@ pub fn wal_payload_body(
 }
 
 pub fn wal_compute_leaf(body: str) -> str {
-    return strata_merkle_leaf(body)
+    return ncp_db_merkle_leaf(body)
 }
 
 pub fn wal_encode_frame(
