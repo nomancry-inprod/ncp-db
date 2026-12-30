@@ -304,6 +304,38 @@ fn http_read_full_request(cli_fd: i64) -> str
     return buf
 }
 
+pub fn http_should_keep_alive(raw_req: str) -> bool {
+    let conn: str = str_trim(http_parse_header(raw_req, "Connection").unwrap_or(""))
+    if str_contains(conn, "close") || str_contains(conn, "Close") || str_contains(conn, "CLOSE") {
+        return false
+    }
+    let crlf: i64 = find_char(raw_req, "\n", 0)
+    let first_line: str = if crlf > 0 { str_slice(raw_req, 0, crlf) } else { raw_req }
+    if str_contains(first_line, "HTTP/1.0") {
+        return str_contains(conn, "keep-alive") || str_contains(conn, "Keep-Alive") || str_contains(conn, "KEEP-ALIVE")
+    }
+    return true
+}
+
+pub fn http_apply_connection_header(resp: str, keep_alive: bool) -> str {
+    if !keep_alive {
+        return resp
+    }
+    let marker: str = "\r\nConnection: close\r\n\r\n"
+    let n: i64 = str_len(resp)
+    let mlen: i64 = str_len(marker)
+    let mut i: i64 = 0
+    while i + mlen <= n {
+        if str_eq(str_slice(resp, i, i + mlen), marker) {
+            let head: str = str_slice(resp, 0, i)
+            let tail: str = str_slice(resp, i + mlen, n)
+            return str_concat(str_concat(head, "\r\nConnection: keep-alive\r\nKeep-Alive: timeout=1, max=64\r\n\r\n"), tail)
+        }
+        i = i + 1
+    }
+    return resp
+}
+
 pub fn ncp_db_serve(db_in: NcpDb, host: str, port: i64, max_reqs: i64, timeout_ms: i64, auth_token: str) -> res[i64, str]
     uses [IO, FS.Read, FS.Write, Clock, Net.Listen]
 {
@@ -316,16 +348,40 @@ pub fn ncp_db_serve(db_in: NcpDb, host: str, port: i64, max_reqs: i64, timeout_m
     print(str_concat(str_concat("ncp-db HTTP/1.1 listening on http://", host), str_concat(":", i64_to_str(bound_port))))
     let mut served: i64 = 0
     let mut running: bool = true
+    let max_ka_reqs: i64 = 64
+    let ka_idle_ms: i64 = if timeout_ms < 25 { timeout_ms } else { 25 }
     while running {
         let cli_fd: i64 = tcp_accept_timeout(listen_fd, timeout_ms)
         if cli_fd >= 0 {
-            let _rc: i64 = http_set_sock_timeouts(cli_fd, timeout_ms, timeout_ms)
-            let raw_req: str = http_read_full_request(cli_fd)
-            if str_len(raw_req) > 0 {
-                let disp: HttpDispatchResult = ncp_db_http_dispatch_auth(db, raw_req, auth_token)
-                db = disp.db
-                let _wr: res[i64, str] = tcp_write_all_timeout(cli_fd, disp.response, timeout_ms)
-                served = served + 1
+            let _rc0: i64 = http_set_sock_timeouts(cli_fd, timeout_ms, timeout_ms)
+            let mut conn_reqs: i64 = 0
+            let mut keep_alive: bool = true
+            while keep_alive && conn_reqs < max_ka_reqs {
+                if conn_reqs > 0 {
+                    let _rck: i64 = http_set_sock_timeouts(cli_fd, ka_idle_ms, timeout_ms)
+                }
+                let raw_req: str = http_read_full_request(cli_fd)
+                if str_len(raw_req) == 0 {
+                    keep_alive = false
+                } else {
+                    let disp: HttpDispatchResult = ncp_db_http_dispatch_auth(db, raw_req, auth_token)
+                    db = disp.db
+                    let next_served: i64 = served + 1
+                    let next_conn_reqs: i64 = conn_reqs + 1
+                    let can_continue: bool = http_should_keep_alive(raw_req) && next_conn_reqs < max_ka_reqs && (max_reqs <= 0 || next_served < max_reqs)
+                    let out_resp: str = http_apply_connection_header(disp.response, can_continue)
+                    let wr: res[i64, str] = tcp_write_all_timeout(cli_fd, out_resp, timeout_ms)
+                    served = next_served
+                    conn_reqs = next_conn_reqs
+                    match wr {
+                        Ok(_) => {
+                            keep_alive = can_continue
+                        }
+                        Err(_) => {
+                            keep_alive = false
+                        }
+                    }
+                }
             }
             tcp_close(cli_fd)
         }
