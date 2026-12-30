@@ -1,0 +1,6 @@
+# Code-to-Doc Drift Map (code_path<TAB>doc_path)
+# Checked via nomancry-inprod/.github/scripts/check-doc-drift.sh
+src/pgwire.nc	README.md
+src/sql.nc	README.md
+src/merkle.nc	GLOSSARY.md
+src/wal_codec.nc	docs/decisions/ADR-001-pgv3-wire-and-verifiable-wal.md
