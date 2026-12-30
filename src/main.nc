@@ -1184,3 +1184,16 @@ pub fn test_ncp_db_validated_cli_boundaries() {
         Err(_) => assert(true),
     }
 }
+
+pub fn test_http_keep_alive_headers() {
+    assert(http_should_keep_alive("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+    assert(!http_should_keep_alive("GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+    assert(!http_should_keep_alive("GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n"))
+    assert(http_should_keep_alive("GET /health HTTP/1.0\r\nHost: localhost\r\nConnection: Keep-Alive\r\n\r\n"))
+    let base: str = http_json_resp(200, "{\"ok\":true}")
+    let kept: str = http_apply_connection_header(base, true)
+    let closed: str = http_apply_connection_header(base, false)
+    assert(str_contains(kept, "Connection: keep-alive"))
+    assert(str_contains(kept, "Keep-Alive: timeout=1, max=64"))
+    assert(str_contains(closed, "Connection: close"))
+}
