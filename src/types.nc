@@ -8,6 +8,18 @@ import nc_reflex
 // be consumed by either `ncp_db_tx_commit` or `ncp_db_tx_rollback`. Dropping an
 // open transaction or reusing a moved handle is rejected statically by `nc check`.
 
+// Compile-time Validated Types (Nomancry v4.1+) for CLI/network boundaries.
+pub type ListenPort = i64 where self >= 0 && self <= 65535
+pub type NonNegCount = i64 where self >= 0
+
+pub fn parse_listen_port(raw: str) -> res[ListenPort, str] {
+    return ListenPort.parse(untrusted(raw))
+}
+
+pub fn parse_non_neg_count(raw: str) -> res[NonNegCount, str] {
+    return NonNegCount.parse(untrusted(raw))
+}
+
 pub linear struct TxLease {
     payload: str,
 }
