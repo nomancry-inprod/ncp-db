@@ -23,4 +23,4 @@ Implement a native pure-`.nc` PostgreSQL v3 wire protocol server (`src/pgwire.nc
 
 - **Positive:** Standard PG v3 clients connect directly to `:7432`; writes carry cryptographic Merkle auditability with zero `FFI`.
 - **Negative / Trade-offs:** SQL grammar coverage in `v0.9.0` is an explicit subset rather than full PostgreSQL parity.
-- **Follow-up / Verification:** Verified on `nc v4.4.0` via `nc check`, `nc test`, and `nc build --release`.
+- **Follow-up / Verification:** Verified on `nc v0.0.41` via `nc check`, `nc test`, and `nc build --release`.
