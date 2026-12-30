@@ -202,3 +202,139 @@ pub fn vec_search_top_k_json(
     }
     return str_concat(out, "]")
 }
+
+// Parse CSV vector into dense `vec[f64]` once for cached similarity searches.
+pub fn vec_parse_f64_list(csv: str) -> vec[f64] {
+    let mut out: vec[f64] = vec[f64]()
+    let n: i64 = csv_count(csv)
+    let mut i: i64 = 0
+    while i < n {
+        out.push(vec_parse_f64(csv_at(csv, i)))
+        i = i + 1
+    }
+    return out
+}
+
+// Cosine similarity directly on pre-parsed `vec[f64]` (zero string parsing).
+pub fn vec_cosine_f64(a: vec[f64], b: vec[f64]) -> f64 {
+    let na: i64 = a.len()
+    let nb: i64 = b.len()
+    if na == 0 || na != nb {
+        return -2.0
+    }
+    let mut dot: f64 = 0.0
+    let mut norm_a: f64 = 0.0
+    let mut norm_b: f64 = 0.0
+    let mut i: i64 = 0
+    while i < na {
+        let va: f64 = a[i]
+        let vb: f64 = b[i]
+        dot = dot + va * vb
+        norm_a = norm_a + va * va
+        norm_b = norm_b + vb * vb
+        i = i + 1
+    }
+    let denom: f64 = vec_sqrt(norm_a) * vec_sqrt(norm_b)
+    if denom <= 0.000000000001 {
+        return 0.0
+    }
+    return dot / denom
+}
+
+// Check if a vector's JSON metadata matches an optional `field = value` filter.
+pub fn vec_meta_matches(meta_json: str, filter_field: str, filter_val: str) -> bool {
+    if str_len(filter_field) == 0 {
+        return true
+    }
+    let f_str: str = json_get_str(meta_json, filter_field).unwrap_or("__STRATA_MISS__")
+    if !str_eq(f_str, "__STRATA_MISS__") {
+        return str_eq(f_str, filter_val)
+    }
+    let f_i64: i64 = json_get_i64(meta_json, filter_field).unwrap_or(-9223372036854775807)
+    if f_i64 != -9223372036854775807 {
+        return str_eq(i64_to_str(f_i64), filter_val)
+    }
+    return false
+}
+
+// Fast top-K cosine similarity search using pre-parsed `vec[f64]` cache
+// and optional metadata equality filter.
+pub fn vec_search_top_k_cached_json(
+    query_csv: str,
+    ids: vec[str],
+    cached_vecs: map[str, vec[f64]],
+    packed_vecs: map[str, str],
+    top_k: i64,
+    filter_field: str,
+    filter_val: str
+) -> str {
+    let total: i64 = ids.len()
+    if total == 0 || top_k <= 0 {
+        return "[]"
+    }
+    let qvec: vec[f64] = vec_parse_f64_list(query_csv)
+    if qvec.len() == 0 {
+        return "[]"
+    }
+    let mut k: i64 = top_k
+    if k > total {
+        k = total
+    }
+    let mut picked: map[str, bool] = map[str, bool]()
+    let mut out: str = "["
+    let mut emitted: i64 = 0
+    let mut step: i64 = 0
+    while step < k {
+        let mut best_id: str = ""
+        let mut best_score: f64 = -2.0
+        let mut best_meta: str = "{}"
+        let mut i: i64 = 0
+        while i < total {
+            let vid: str = ids[i]
+            if !picked.has(vid) {
+                let packed: str = packed_vecs.get(vid).unwrap_or("")
+                let meta: str = vec_unpack_meta(packed)
+                if vec_meta_matches(meta, filter_field, filter_val) {
+                    let mut sc: f64 = -2.0
+                    if cached_vecs.has(vid) {
+                        let cv: vec[f64] = cached_vecs.get(vid).unwrap_or(vec[f64]())
+                        sc = vec_cosine_f64(qvec, cv)
+                    } else {
+                        sc = vec_cosine_f64(qvec, vec_parse_f64_list(vec_unpack_csv(packed)))
+                    }
+                    if sc > best_score {
+                        best_score = sc
+                        best_id = vid
+                        best_meta = meta
+                    }
+                }
+            }
+            i = i + 1
+        }
+        if str_len(best_id) == 0 || best_score < -1.5 {
+            step = k
+        } else {
+            let mut pm: map[str, bool] = picked
+            pm.set(best_id, true)
+            picked = pm
+            if emitted > 0 {
+                out = str_concat(out, ",")
+            }
+            let mut obj: str = "{\"id\":"
+            obj = str_concat(obj, json_quote(best_id))
+            obj = str_concat(obj, ",\"score\":")
+            obj = str_concat(obj, f64_to_str(best_score))
+            obj = str_concat(obj, ",\"meta\":")
+            if json_is_valid(best_meta) {
+                obj = str_concat(obj, best_meta)
+            } else {
+                obj = str_concat(obj, json_quote(best_meta))
+            }
+            obj = str_concat(obj, "}")
+            out = str_concat(out, obj)
+            emitted = emitted + 1
+            step = step + 1
+        }
+    }
+    return str_concat(out, "]")
+}

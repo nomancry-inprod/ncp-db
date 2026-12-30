@@ -55,7 +55,37 @@ pub fn strata_empty_db(dir: str) -> StrataDb {
         wal_valid_len: 0,
         next_tx_id: 1,
         key_filter: reflex_filter_new(4096),
+        keys_vec: vec[str](),
+        vec_ids_vec: vec[str](),
+        vec_f64_cache: map[str, vec[f64]](),
+        table_set: map[str, bool](),
+        index_set: map[str, bool](),
     }
+}
+
+fn vec_str_remove(xs: vec[str], target: str) -> vec[str] {
+    let mut out: vec[str] = vec[str]()
+    let mut i: i64 = 0
+    while i < xs.len() {
+        if !str_eq(xs[i], target) {
+            out.push(xs[i])
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn vec_str_add_unique(xs_in: vec[str], target: str) -> vec[str] {
+    let mut i: i64 = 0
+    while i < xs_in.len() {
+        if str_eq(xs_in[i], target) {
+            return xs_in
+        }
+        i = i + 1
+    }
+    let mut xs: vec[str] = xs_in
+    xs.push(target)
+    return xs
 }
 
 pub fn history_encode(seq: i64, op: str, full_key: str, value: str) -> str {
@@ -206,10 +236,10 @@ pub fn rebuild_index_for_field(db_in: StrataDb, tenant: str, tbl: str, field: st
     let row_prefix: str = str_concat(str_concat("tbl:", tbl), ":")
     let scope_prefix: str = strata_scoped_key(tenant, row_prefix)
     let prefix_len: i64 = str_len(scope_prefix)
-    let total: i64 = nl_count(db.keys_nl)
+    let total: i64 = db.keys_vec.len()
     let mut i: i64 = 0
     while i < total {
-        let fk: str = nl_at(db.keys_nl, i)
+        let fk: str = db.keys_vec[i]
         if str_starts_with(fk, scope_prefix) {
             let row_id: str = str_slice(fk, prefix_len, str_len(fk))
             let doc: str = db.entries.get(fk).unwrap_or("{}")
@@ -263,6 +293,9 @@ pub fn apply_frame_in_mem(db_in: StrataDb, frame: WalFrame) -> StrataDb {
         db.entries = m
         if is_new_key {
             db.keys_nl = nl_append(db.keys_nl, full_key)
+            let mut kv: vec[str] = db.keys_vec
+            kv.push(full_key)
+            db.keys_vec = kv
             db.key_filter = reflex_filter_insert(db.key_filter, full_key)
         }
         let mut ex: map[str, i64] = db.expiries
@@ -287,6 +320,7 @@ pub fn apply_frame_in_mem(db_in: StrataDb, frame: WalFrame) -> StrataDb {
         let _rm: opt[str] = m.remove(full_key)
         db.entries = m
         db.keys_nl = nl_remove(db.keys_nl, full_key)
+        db.keys_vec = vec_str_remove(db.keys_vec, full_key)
         let mut ex: map[str, i64] = db.expiries
         let _rm_ex: opt[i64] = ex.remove(full_key)
         db.expiries = ex
@@ -294,9 +328,15 @@ pub fn apply_frame_in_mem(db_in: StrataDb, frame: WalFrame) -> StrataDb {
     }
     if str_eq(frame.op, "TBL") {
         db.tables_nl = nl_add_unique(db.tables_nl, full_key)
+        let mut ts: map[str, bool] = db.table_set
+        ts.set(full_key, true)
+        db.table_set = ts
     }
     if str_eq(frame.op, "IDX") {
         db.indexes_nl = nl_add_unique(db.indexes_nl, full_key)
+        let mut ix: map[str, bool] = db.index_set
+        ix.set(full_key, true)
+        db.index_set = ix
         let dot: i64 = find_char(frame.key, ".", 0)
         if dot > 0 {
             let tbl: str = str_slice(frame.key, 0, dot)
@@ -306,12 +346,16 @@ pub fn apply_frame_in_mem(db_in: StrataDb, frame: WalFrame) -> StrataDb {
     }
     if str_eq(frame.op, "TDROP") {
         db.tables_nl = nl_remove(db.tables_nl, full_key)
+        let mut ts: map[str, bool] = db.table_set
+        let _rm_t: opt[bool] = ts.remove(full_key)
+        db.table_set = ts
         let row_prefix: str = strata_scoped_key(frame.tenant, str_concat(str_concat("tbl:", frame.key), ":"))
-        let total_k: i64 = nl_count(db.keys_nl)
+        let total_k: i64 = db.keys_vec.len()
         let mut kept_keys: str = ""
+        let mut kept_kv: vec[str] = vec[str]()
         let mut ki: i64 = 0
         while ki < total_k {
-            let fk: str = nl_at(db.keys_nl, ki)
+            let fk: str = db.keys_vec[ki]
             if str_starts_with(fk, row_prefix) {
                 let old_opt: opt[str] = db.entries.get(fk)
                 match old_opt {
@@ -328,41 +372,60 @@ pub fn apply_frame_in_mem(db_in: StrataDb, frame: WalFrame) -> StrataDb {
                 db.expiries = ex
             } else {
                 kept_keys = nl_append(kept_keys, fk)
+                kept_kv.push(fk)
             }
             ki = ki + 1
         }
         db.keys_nl = kept_keys
+        db.keys_vec = kept_kv
         let idx_prefix: str = strata_scoped_key(frame.tenant, str_concat(frame.key, "."))
         let total_i: i64 = nl_count(db.indexes_nl)
         let mut kept_idx: str = ""
+        let mut ix: map[str, bool] = db.index_set
         let mut ii: i64 = 0
         while ii < total_i {
             let spec: str = nl_at(db.indexes_nl, ii)
             if !str_starts_with(spec, idx_prefix) {
                 kept_idx = nl_append(kept_idx, spec)
+            } else {
+                let _rm_i: opt[bool] = ix.remove(spec)
             }
             ii = ii + 1
         }
         db.indexes_nl = kept_idx
+        db.index_set = ix
         return db
     }
     if str_eq(frame.op, "IDROP") {
         db.indexes_nl = nl_remove(db.indexes_nl, full_key)
+        let mut ix: map[str, bool] = db.index_set
+        let _rm_i: opt[bool] = ix.remove(full_key)
+        db.index_set = ix
     }
     if str_eq(frame.op, "VEC") {
         let is_new_vec: bool = !db.vectors.has(full_key)
         let mut vm: map[str, str] = db.vectors
         vm.set(full_key, frame.value)
         db.vectors = vm
+        let mut vc: map[str, vec[f64]] = db.vec_f64_cache
+        vc.set(full_key, vec_parse_f64_list(vec_unpack_csv(frame.value)))
+        db.vec_f64_cache = vc
         if is_new_vec {
             db.vec_ids_nl = nl_append(db.vec_ids_nl, full_key)
+            let mut vv: vec[str] = db.vec_ids_vec
+            vv.push(full_key)
+            db.vec_ids_vec = vv
         }
     }
     if str_eq(frame.op, "VDEL") {
         let mut vm: map[str, str] = db.vectors
         let _rm: opt[str] = vm.remove(full_key)
         db.vectors = vm
+        let mut vc: map[str, vec[f64]] = db.vec_f64_cache
+        let _rm_vc: opt[vec[f64]] = vc.remove(full_key)
+        db.vec_f64_cache = vc
         db.vec_ids_nl = nl_remove(db.vec_ids_nl, full_key)
+        db.vec_ids_vec = vec_str_remove(db.vec_ids_vec, full_key)
     }
     db.seq = frame.seq
     db.last_leaf = frame.leaf_hex
@@ -424,6 +487,9 @@ pub fn load_snapshot_buf(db_in: StrataDb, buf: str) -> res[StrataDb, str] {
             db.entries = m
             if is_new_snap {
                 db.keys_nl = nl_append(db.keys_nl, key)
+                let mut kv: vec[str] = db.keys_vec
+                kv.push(key)
+                db.keys_vec = kv
                 db.key_filter = reflex_filter_insert(db.key_filter, key)
             }
             let mut ex: map[str, i64] = db.expiries
@@ -433,15 +499,25 @@ pub fn load_snapshot_buf(db_in: StrataDb, buf: str) -> res[StrataDb, str] {
         }
         if str_eq(kind, "TBL") {
             db.tables_nl = nl_add_unique(db.tables_nl, key)
+            let mut ts: map[str, bool] = db.table_set
+            ts.set(key, true)
+            db.table_set = ts
         }
         if str_eq(kind, "IDX") {
             db.indexes_nl = nl_add_unique(db.indexes_nl, key)
+            let mut ix: map[str, bool] = db.index_set
+            ix.set(key, true)
+            db.index_set = ix
         }
         if str_eq(kind, "VEC") {
             let mut vm: map[str, str] = db.vectors
             vm.set(key, val)
             db.vectors = vm
+            let mut vc: map[str, vec[f64]] = db.vec_f64_cache
+            vc.set(key, vec_parse_f64_list(vec_unpack_csv(val)))
+            db.vec_f64_cache = vc
             db.vec_ids_nl = nl_add_unique(db.vec_ids_nl, key)
+            db.vec_ids_vec = vec_str_add_unique(db.vec_ids_vec, key)
         }
         pos = p_nl + 1
     }
@@ -621,7 +697,7 @@ pub fn strata_scan_paged_json(db: StrataDb, tenant: str, prefix: str, limit: i64
     let scope_base: str = strata_scoped_key(tenant, "")
     let base_len: i64 = str_len(scope_base)
     let now_ms: i64 = clock_now_ms()
-    let total: i64 = nl_count(db.keys_nl)
+    let total: i64 = db.keys_vec.len()
     let mut out: str = "["
     let mut seen: i64 = 0
     let mut emitted: i64 = 0
@@ -630,7 +706,7 @@ pub fn strata_scan_paged_json(db: StrataDb, tenant: str, prefix: str, limit: i64
         if limit > 0 && emitted >= limit {
             i = total
         } else {
-            let fk: str = nl_at(db.keys_nl, i)
+            let fk: str = db.keys_vec[i]
             if str_starts_with(fk, scope_prefix) {
                 let exp_ms: i64 = db.expiries.get(fk).unwrap_or(0)
                 if exp_ms == 0 || now_ms < exp_ms {
@@ -868,7 +944,7 @@ pub fn strata_table_select_op(
 
     // Fast path: use O(1) secondary index when `WHERE field = val` matches an active index.
     let spec: str = strata_scoped_key(tenant, idx_spec_name(table, where_field))
-    if str_len(where_field) > 0 && str_eq(where_op, "=") && nl_contains(db.indexes_nl, spec) {
+    if str_len(where_field) > 0 && str_eq(where_op, "=") && db.index_set.has(spec) {
         let bk: str = idx_bucket_key(tenant, table, where_field, where_val)
         let bucket: str = db.sec_index.get(bk).unwrap_or("")
         let bn: i64 = nl_count(bucket)
@@ -910,10 +986,10 @@ pub fn strata_table_select_op(
     let row_prefix: str = str_concat(str_concat("tbl:", table), ":")
     let scope_prefix: str = strata_scoped_key(tenant, row_prefix)
     let prefix_len: i64 = str_len(scope_prefix)
-    let total: i64 = nl_count(db.keys_nl)
+    let total: i64 = db.keys_vec.len()
     let mut i: i64 = 0
     while i < total {
-        let fk: str = nl_at(db.keys_nl, i)
+        let fk: str = db.keys_vec[i]
         if str_starts_with(fk, scope_prefix) {
             let exp_ms: i64 = db.expiries.get(fk).unwrap_or(0)
             if exp_ms == 0 || now_ms < exp_ms {
@@ -970,23 +1046,38 @@ pub fn strata_vec_put(
     return append_op(db, "VEC", tenant, id, packed, 0)
 }
 
-pub fn strata_vec_search_json(db: StrataDb, tenant: str, query_csv: str, top_k: i64) -> str {
+pub fn strata_vec_search_filtered_json(
+    db: StrataDb,
+    tenant: str,
+    query_csv: str,
+    top_k: i64,
+    filter_field: str,
+    filter_val: str
+) -> str {
     let scope_base: str = strata_scoped_key(tenant, "")
     let base_len: i64 = str_len(scope_base)
-    let total: i64 = nl_count(db.vec_ids_nl)
-    let mut scoped_ids: str = ""
+    let total: i64 = db.vec_ids_vec.len()
+    let mut scoped_ids: vec[str] = vec[str]()
     let mut scoped_vecs: map[str, str] = map[str, str]()
+    let mut scoped_cache: map[str, vec[f64]] = map[str, vec[f64]]()
     let mut i: i64 = 0
     while i < total {
-        let fk: str = nl_at(db.vec_ids_nl, i)
+        let fk: str = db.vec_ids_vec[i]
         if str_starts_with(fk, scope_base) {
             let short_id: str = str_slice(fk, base_len, str_len(fk))
-            scoped_ids = nl_append(scoped_ids, short_id)
+            scoped_ids.push(short_id)
             scoped_vecs.set(short_id, db.vectors.get(fk).unwrap_or(""))
+            if db.vec_f64_cache.has(fk) {
+                scoped_cache.set(short_id, db.vec_f64_cache.get(fk).unwrap_or(vec[f64]()))
+            }
         }
         i = i + 1
     }
-    return vec_search_top_k_json(query_csv, scoped_ids, scoped_vecs, top_k)
+    return vec_search_top_k_cached_json(query_csv, scoped_ids, scoped_cache, scoped_vecs, top_k, filter_field, filter_val)
+}
+
+pub fn strata_vec_search_json(db: StrataDb, tenant: str, query_csv: str, top_k: i64) -> str {
+    return strata_vec_search_filtered_json(db, tenant, query_csv, top_k, "", "")
 }
 
 // --- Compile-Time Linear ACID Transactions (Atomic Group-Commit) ------------
@@ -1694,7 +1785,7 @@ pub fn strata_keyed_root_tag(db: StrataDb, key: secret[bytes[32]]) -> str {
 }
 
 pub fn strata_table_exists(db: StrataDb, tenant: str, table: str) -> bool {
-    return nl_contains(db.tables_nl, strata_scoped_key(tenant, table))
+    return db.table_set.has(strata_scoped_key(tenant, table))
 }
 
 pub fn strata_drop_table(db: StrataDb, tenant: str, table: str) -> res[StrataDb, str]
@@ -1704,7 +1795,7 @@ pub fn strata_drop_table(db: StrataDb, tenant: str, table: str) -> res[StrataDb,
         return Err("invalid table name")
     }
     let full_tbl: str = strata_scoped_key(tenant, table)
-    if !nl_contains(db.tables_nl, full_tbl) {
+    if !db.table_set.has(full_tbl) {
         return Err(str_concat("table does not exist: ", table))
     }
     return append_op(db, "TDROP", tenant, table, "", 0)
@@ -1719,7 +1810,7 @@ pub fn strata_update_doc(db: StrataDb, tenant: str, table: str, id: str, new_doc
     if !json_is_valid(new_doc_json) {
         return Err("updated row value must be valid JSON")
     }
-    if !nl_contains(db.tables_nl, strata_scoped_key(tenant, table)) {
+    if !db.table_set.has(strata_scoped_key(tenant, table)) {
         return Err(str_concat("table does not exist: ", table))
     }
     return strata_put(db, tenant, table_row_key(table, id), new_doc_json, 0)
@@ -1750,10 +1841,10 @@ pub fn strata_table_matching_ids(
     }
     let row_prefix: str = strata_scoped_key(tenant, str_concat(str_concat("tbl:", table), ":"))
     let plen: i64 = str_len(row_prefix)
-    let total: i64 = nl_count(db.keys_nl)
+    let total: i64 = db.keys_vec.len()
     let mut i: i64 = 0
     while i < total {
-        let fk: str = nl_at(db.keys_nl, i)
+        let fk: str = db.keys_vec[i]
         if str_starts_with(fk, row_prefix) {
             let exp_ms: i64 = db.expiries.get(fk).unwrap_or(0)
             if exp_ms == 0 || now_ms < exp_ms {
