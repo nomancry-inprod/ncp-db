@@ -12,11 +12,11 @@
 
 *Current version: `0.9.0`*
 
-![Strata Architecture](assets/architecture.svg)
+![ncp-db Architecture](assets/architecture.svg)
 
-## Why Strata?
+## Why ncp-db?
 
-Strata is designed from first principles around NC's compile-time safety guarantees rather than wrapping legacy C databases:
+ncp-db is designed from first principles around NC's compile-time safety guarantees rather than wrapping legacy C databases:
 
 - **Compile-Time Linear ACID Transactions (`linear struct TxLease`)**: Opening a transaction returns a linear value that the NC move-checker forces every code path to terminate in either `strata_tx_commit` or `strata_tx_rollback`. Leaking or double-using a transaction fails at compile time (`E219_USE_AFTER_MOVE`).
 - **Static Capability Isolation**: Pure query parsing, Merkle proof verification, encryption-at-rest primitives, WAL framing, and dense vector cosine search declare zero capabilities (`uses []`). Storage is strictly scoped to `[FS.Read, FS.Write, Clock]` with `Proc`, `FFI`, and outbound `Net.Http`/`Net.Https` denied in `nc.toml`.
@@ -86,7 +86,7 @@ db = strata_tx_commit(db, tx2).unwrap_or(db)
 | :--- | :--- |
 | **KV & TTL** | `PUT <key> <value>`, `PUTEX <key> <ttl_ms> <value>`, `GET <key>`, `DEL <key>`, `SCAN [prefix] [LIMIT <n>] [OFFSET <m>]` |
 | **Tables & Indexes** | `CREATE TABLE <name>`, `CREATE INDEX <table> <field>`, `DROP INDEX <table> <field>`, `INDEXES`, `INSERT INTO <table> ID <id> VALUE <json>`, `SELECT FROM <table> [WHERE <field> (=\|!=\|>\|<\|>=\|<=) <val>] [LIMIT <n>] [OFFSET <m>]`, `COUNT FROM <table> [WHERE ...]`, `DELETE FROM <table> ID <id>` |
-| **Vectors** | `VEC PUT <id> <v1,v2,...> [META <json>]`, `VEC SEARCH <v1,v2,...> TOP <k>` |
+| **Vectors** | `VEC PUT <id> <v1,v2,...> [META <json>]`, `VEC SEARCH <v1,v2,...> TOP <k> [WHERE <field> = <val>]` |
 | **Time-Travel** | `AS OF <seq> GET <key>`, `HISTORY <key>` |
 | **Integrity & Ops** | `VERIFY`, `PROOF <seq>`, `REPLICATE FROM <seq>`, `EXPORT`, `IMPORT <json>`, `GC TTL`, `COMPACT`, `STATS` |
 
@@ -95,6 +95,7 @@ db = strata_tx_commit(db, tx2).unwrap_or(db)
 | Method & Route | Description |
 | :--- | :--- |
 | `GET /health` | Liveness check (`{"ok":true,"engine":"strata","version":"0.9.0"}`), always public |
+| `GET /metrics` | Prometheus text exposition metrics (`strata_seq`, `strata_live_keys`, `strata_wal_frames`, `strata_tables_total`, `strata_indexes_total`, `strata_index_hits_total`, `strata_vectors_total`, `strata_torn_tail_repaired`) |
 | `GET /stats` | Live key, table, vector, WAL frame counts & Merkle root |
 | `GET /verify` | Full on-disk BLAKE2b-256 WAL hash-chain verification |
 | `POST /query` | Execute any StrataQL statement in request body (supports `?tenant=<id>`) |
@@ -109,7 +110,7 @@ db = strata_tx_commit(db, tx2).unwrap_or(db)
 
 ## Connect with DBeaver / `psql` / TablePlus (Native PostgreSQL Wire Protocol v3)
 
-As of v0.7.0/v0.9.0, Strata includes a native pure-NC PostgreSQL Wire Protocol v3 server (`src/pgwire.nc`) with zero external dependencies:
+As of v0.7.0/v0.9.0, ncp-db includes a native pure-NC PostgreSQL Wire Protocol v3 server (`src/pgwire.nc`) with zero external dependencies:
 
 - **Simple Query (`Q`)** and **Extended Query (`Parse` / `Bind` / `Describe` / `Execute` / `Close`)**
 - **Parameterized Queries** (`$1`, `$2`, ...) with safe literal escaping and binary/text format decoding
@@ -158,25 +159,9 @@ python3 tools/pgwire_bridge.py --port 5433 --strata-url http://127.0.0.1:7432 --
 | Workload | Before (v0.1.0) | After (v0.3.0) | Speedup |
 | :--- | ---: | ---: | ---: |
 | 500 durable BLAKE2b WAL writes (`--batch` group-commit) | 27,667 ms | **98 ms** | **282x** |
-| 500 in-memory key lookups | < 1 ms | **0 ms** |: |
-| Native binary size (v0.1.0 → v0.3.0) | 598 KB | **697 KB** |, |
+| 500 in-memory key lookups | < 1 ms | **0 ms** | - |
+| Native binary size (v0.1.0 → v0.3.0) | 598 KB | **697 KB** | - |
 
 ## License
 
 Apache-2.0
-
-## Connect with DBeaver / `psql` / TablePlus (Native Pure-NC PostgreSQL v3)
-
-Strata v0.9.0 includes a built-in pure NC PostgreSQL Wire Protocol v3 server (`src/pgwire.nc`) supporting both Simple Query and Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Flush`/`Sync` with `$1`/`$2` parameters, binary `int2`/`int4`/`int8`/`bool`/`NULL`, real named columns grid, and DBeaver sidebar introspection via `pg_catalog.pg_tables`, `pg_catalog.pg_attribute`, `pg_catalog.pg_type`, `information_schema.columns`). No Python bridge or extra drivers required.
-
-```bash
-./strata pgwire --dir ./data --host 127.0.0.1 --port 5433 --auth-token YOUR_TOKEN
-```
-
-**DBeaver connection settings** (New Connection → **PostgreSQL**):
-- **Host:** `127.0.0.1`
-- **Port:** `5433`
-- **Database:** `strata` (or a tenant name)
-- **Username:** `strata`
-- **Password:** `YOUR_TOKEN` (leave blank if `--auth-token` is omitted)
-- **SSL:** Disabled

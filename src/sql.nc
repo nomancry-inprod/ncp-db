@@ -60,8 +60,8 @@ pub fn sql_session_close_abort(sess: SqlTxSession) -> StrataDb
     uses [FS.Write]
 {
     if sess.in_tx {
-        if str_len(sess.base_db.wal_path) > 0 {
-            let _w: res[i64, str] = fs_write_atomic(sess.base_db.wal_path, sess.base_wal)
+        if str_len(sess.base_wal) > 0 {
+            let _w: res[i64, str] = fs_write_atomic(sess.base_wal, "")
         }
         return sess.base_db
     }
@@ -806,6 +806,425 @@ fn sql_translate_drop_table(db: StrataDb, tenant: str, q: str, up: str) -> SqlEx
     }
 }
 
+fn sql_is_simple_where(w_raw: str) -> bool {
+    let w: str = str_trim(w_raw)
+    if str_len(w) == 0 { return true }
+    let up: str = ascii_upper(w)
+    if sql_find_kw_outside_quotes(up, " AND ", 0) >= 0 { return false }
+    if sql_find_kw_outside_quotes(up, " OR ", 0) >= 0 { return false }
+    if sql_find_kw_outside_quotes(up, " IN ", 0) >= 0 { return false }
+    if sql_find_kw_outside_quotes(up, " IN(", 0) >= 0 { return false }
+    if sql_find_kw_outside_quotes(up, " LIKE ", 0) >= 0 { return false }
+    if sql_find_kw_outside_quotes(up, " ILIKE ", 0) >= 0 { return false }
+    if sql_find_kw_outside_quotes(up, " BETWEEN ", 0) >= 0 { return false }
+    if sql_find_kw_outside_quotes(up, " IS NULL", 0) >= 0 { return false }
+    if sql_find_kw_outside_quotes(up, " IS NOT NULL", 0) >= 0 { return false }
+    if find_char(w, "(", 0) >= 0 { return false }
+    return true
+}
+
+fn sql_like_match(text_in: str, pat_in: str, case_insensitive: bool) -> bool {
+    let mut text: str = text_in
+    let mut pat: str = pat_in
+    if case_insensitive {
+        text = ascii_upper(text_in)
+        pat = ascii_upper(pat_in)
+    }
+    let tn: i64 = str_len(text)
+    let pn: i64 = str_len(pat)
+    let mut ti: i64 = 0
+    let mut pi: i64 = 0
+    let mut star_idx: i64 = -1
+    let mut match_idx: i64 = 0
+    while ti < tn {
+        if pi < pn && (str_eq(str_slice(pat, pi, pi + 1), "_") || str_eq(str_slice(pat, pi, pi + 1), str_slice(text, ti, ti + 1))) {
+            ti = ti + 1
+            pi = pi + 1
+        } else if pi < pn && str_eq(str_slice(pat, pi, pi + 1), "%") {
+            star_idx = pi
+            match_idx = ti
+            pi = pi + 1
+        } else if star_idx >= 0 {
+            pi = star_idx + 1
+            match_idx = match_idx + 1
+            ti = match_idx
+        } else {
+            return false
+        }
+    }
+    while pi < pn && str_eq(str_slice(pat, pi, pi + 1), "%") {
+        pi = pi + 1
+    }
+    return pi == pn
+}
+
+fn sql_strip_outer_parens(s_in: str) -> str {
+    let mut s: str = str_trim(s_in)
+    let mut keep: bool = true
+    while keep && str_len(s) >= 2 && str_eq(str_slice(s, 0, 1), "(") && str_eq(str_slice(s, str_len(s) - 1, str_len(s)), ")") {
+        let n: i64 = str_len(s)
+        let mut depth: i64 = 0
+        let mut in_sq: bool = false
+        let mut in_dq: bool = false
+        let mut wraps_all: bool = true
+        let mut i: i64 = 0
+        while i < n {
+            let ch: str = str_slice(s, i, i + 1)
+            if str_eq(ch, "'") && !in_dq {
+                in_sq = !in_sq
+            } else if str_eq(ch, "\"") && !in_sq {
+                in_dq = !in_dq
+            } else if !in_sq && !in_dq {
+                if str_eq(ch, "(") { depth = depth + 1 }
+                else if str_eq(ch, ")") {
+                    depth = depth - 1
+                    if depth == 0 && i < n - 1 {
+                        wraps_all = false
+                    }
+                }
+            }
+            i = i + 1
+        }
+        if wraps_all && depth == 0 {
+            s = str_trim(str_slice(s, 1, n - 1))
+        } else {
+            keep = false
+        }
+    }
+    return s
+}
+
+fn sql_split_logical_top(s: str, kw_upper: str) -> vec[str] {
+    let mut out: vec[str] = vec[str]()
+    let up: str = ascii_upper(s)
+    let n: i64 = str_len(s)
+    let kl: i64 = str_len(kw_upper)
+    let is_and: bool = str_eq(kw_upper, " AND ")
+    let mut in_sq: bool = false
+    let mut in_dq: bool = false
+    let mut depth: i64 = 0
+    let mut in_between: bool = false
+    let mut start: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let ch: str = str_slice(s, i, i + 1)
+        if str_eq(ch, "'") && !in_dq {
+            if in_sq && i + 1 < n && str_eq(str_slice(s, i + 1, i + 2), "'") {
+                i = i + 2
+            } else {
+                in_sq = !in_sq
+                i = i + 1
+            }
+        } else if str_eq(ch, "\"") && !in_sq {
+            in_dq = !in_dq
+            i = i + 1
+        } else if !in_sq && !in_dq {
+            if str_eq(ch, "(") {
+                depth = depth + 1
+                i = i + 1
+            } else if str_eq(ch, ")") {
+                if depth > 0 { depth = depth - 1 }
+                i = i + 1
+            } else if depth == 0 && is_and && i + 9 <= n && str_eq(str_slice(up, i, i + 9), " BETWEEN ") {
+                in_between = true
+                i = i + 9
+            } else if depth == 0 && i + kl <= n && str_eq(str_slice(up, i, i + kl), kw_upper) {
+                if is_and && in_between {
+                    in_between = false
+                    i = i + kl
+                } else {
+                    out.push(str_trim(str_slice(s, start, i)))
+                    i = i + kl
+                    start = i
+                }
+            } else {
+                i = i + 1
+            }
+        } else {
+            i = i + 1
+        }
+    }
+    let tail: str = str_trim(str_slice(s, start, n))
+    if str_len(tail) > 0 {
+        out.push(tail)
+    }
+    return out
+}
+
+fn sql_eval_atom_raw(raw_val: str, atom_op: str, rhs: str) -> bool {
+    let v_null: bool = str_eq(raw_val, "null")
+    if str_eq(atom_op, "IS NULL") { return v_null }
+    if str_eq(atom_op, "IS NOT NULL") { return !v_null }
+    if str_eq(atom_op, "LIKE") {
+        if v_null { return false }
+        return sql_like_match(json_raw_to_plain(raw_val), sql_unquote(rhs), false)
+    }
+    if str_eq(atom_op, "NOT LIKE") {
+        if v_null { return false }
+        return !sql_like_match(json_raw_to_plain(raw_val), sql_unquote(rhs), false)
+    }
+    if str_eq(atom_op, "ILIKE") {
+        if v_null { return false }
+        return sql_like_match(json_raw_to_plain(raw_val), sql_unquote(rhs), true)
+    }
+    if str_eq(atom_op, "NOT ILIKE") {
+        if v_null { return false }
+        return !sql_like_match(json_raw_to_plain(raw_val), sql_unquote(rhs), true)
+    }
+    if str_eq(atom_op, "IN") || str_eq(atom_op, "NOT IN") {
+        let lp: i64 = find_char(rhs, "(", 0)
+        let rp: i64 = find_char(rhs, ")", lp + 1)
+        if lp < 0 || rp < 0 { return false }
+        let items: vec[str] = sql_split_csv(str_slice(rhs, lp + 1, rp))
+        let plain: str = json_raw_to_plain(raw_val)
+        let mut found: bool = false
+        let mut k: i64 = 0
+        while k < items.len() {
+            if !v_null && str_eq(plain, sql_unquote(items[k])) {
+                found = true
+            }
+            k = k + 1
+        }
+        if str_eq(atom_op, "IN") { return found }
+        return !found
+    }
+    if str_eq(atom_op, "BETWEEN") || str_eq(atom_op, "NOT BETWEEN") {
+        if v_null { return false }
+        let ap: i64 = sql_find_kw_outside_quotes(rhs, " AND ", 0)
+        if ap < 0 { return false }
+        let lo_v: str = sql_unquote(str_trim(str_slice(rhs, 0, ap)))
+        let hi_v: str = sql_unquote(str_trim(str_slice(rhs, ap + 5, str_len(rhs))))
+        let in_r: bool = sql_compare_cells(raw_val, json_quote(lo_v)) >= 0 && sql_compare_cells(raw_val, json_quote(hi_v)) <= 0
+        if str_eq(atom_op, "BETWEEN") { return in_r }
+        return !in_r
+    }
+    return sql_where_matches_raw(raw_val, atom_op, sql_unquote(rhs))
+}
+
+fn sql_split_atom(atom_in: str) -> vec[str] {
+    let a: str = sql_strip_outer_parens(atom_in)
+    let up: str = ascii_upper(a)
+    let mut out: vec[str] = vec[str]()
+
+    let p_isnn: i64 = sql_find_kw_outside_quotes(up, " IS NOT NULL", 0)
+    if p_isnn > 0 && p_isnn + 12 == str_len(a) {
+        out.push(sql_unquote(str_trim(str_slice(a, 0, p_isnn))))
+        out.push("IS NOT NULL")
+        out.push("")
+        return out
+    }
+    let p_isn: i64 = sql_find_kw_outside_quotes(up, " IS NULL", 0)
+    if p_isn > 0 && p_isn + 8 == str_len(a) {
+        out.push(sql_unquote(str_trim(str_slice(a, 0, p_isn))))
+        out.push("IS NULL")
+        out.push("")
+        return out
+    }
+    let p_nb: i64 = sql_find_kw_outside_quotes(a, " NOT BETWEEN ", 0)
+    if p_nb > 0 {
+        out.push(sql_unquote(str_trim(str_slice(a, 0, p_nb))))
+        out.push("NOT BETWEEN")
+        out.push(str_trim(str_slice(a, p_nb + 13, str_len(a))))
+        return out
+    }
+    let p_b: i64 = sql_find_kw_outside_quotes(a, " BETWEEN ", 0)
+    if p_b > 0 {
+        out.push(sql_unquote(str_trim(str_slice(a, 0, p_b))))
+        out.push("BETWEEN")
+        out.push(str_trim(str_slice(a, p_b + 9, str_len(a))))
+        return out
+    }
+    let p_nin: i64 = sql_find_kw_outside_quotes(a, " NOT IN ", 0)
+    if p_nin > 0 {
+        out.push(sql_unquote(str_trim(str_slice(a, 0, p_nin))))
+        out.push("NOT IN")
+        out.push(str_trim(str_slice(a, p_nin + 8, str_len(a))))
+        return out
+    }
+    let p_in: i64 = sql_find_kw_outside_quotes(a, " IN ", 0)
+    if p_in > 0 {
+        out.push(sql_unquote(str_trim(str_slice(a, 0, p_in))))
+        out.push("IN")
+        out.push(str_trim(str_slice(a, p_in + 4, str_len(a))))
+        return out
+    }
+    let p_nilike: i64 = sql_find_kw_outside_quotes(a, " NOT ILIKE ", 0)
+    if p_nilike > 0 {
+        out.push(sql_unquote(str_trim(str_slice(a, 0, p_nilike))))
+        out.push("NOT ILIKE")
+        out.push(str_trim(str_slice(a, p_nilike + 11, str_len(a))))
+        return out
+    }
+    let p_ilike: i64 = sql_find_kw_outside_quotes(a, " ILIKE ", 0)
+    if p_ilike > 0 {
+        out.push(sql_unquote(str_trim(str_slice(a, 0, p_ilike))))
+        out.push("ILIKE")
+        out.push(str_trim(str_slice(a, p_ilike + 7, str_len(a))))
+        return out
+    }
+    let p_nlike: i64 = sql_find_kw_outside_quotes(a, " NOT LIKE ", 0)
+    if p_nlike > 0 {
+        out.push(sql_unquote(str_trim(str_slice(a, 0, p_nlike))))
+        out.push("NOT LIKE")
+        out.push(str_trim(str_slice(a, p_nlike + 10, str_len(a))))
+        return out
+    }
+    let p_like: i64 = sql_find_kw_outside_quotes(a, " LIKE ", 0)
+    if p_like > 0 {
+        out.push(sql_unquote(str_trim(str_slice(a, 0, p_like))))
+        out.push("LIKE")
+        out.push(str_trim(str_slice(a, p_like + 6, str_len(a))))
+        return out
+    }
+    let w: SqlWhere = sql_parse_where_clause(a)
+    if w.ok && str_len(w.field) > 0 {
+        out.push(w.field)
+        out.push(w.op)
+        out.push(w.val)
+    }
+    return out
+}
+
+fn sql_eval_where_row(rs: SqlRowSet, idx: i64, expr_in: str) -> bool {
+    let e: str = sql_strip_outer_parens(expr_in)
+    if str_len(e) == 0 { return true }
+    let or_parts: vec[str] = sql_split_logical_top(e, " OR ")
+    if or_parts.len() > 1 {
+        let mut i: i64 = 0
+        while i < or_parts.len() {
+            if sql_eval_where_row(rs, idx, or_parts[i]) {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+    let and_parts: vec[str] = sql_split_logical_top(e, " AND ")
+    if and_parts.len() > 1 {
+        let mut i: i64 = 0
+        while i < and_parts.len() {
+            if !sql_eval_where_row(rs, idx, and_parts[i]) {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+    let parts: vec[str] = sql_split_atom(e)
+    if parts.len() != 3 { return false }
+    let raw_v: str = sql_row_get_raw(rs, idx, parts[0])
+    return sql_eval_atom_raw(raw_v, parts[1], parts[2])
+}
+
+fn sql_eval_where_doc(tbl: str, row_id: str, doc: str, where_raw: str) -> bool {
+    if str_len(str_trim(where_raw)) == 0 { return true }
+    let mut lids: vec[str] = vec[str]()
+    let mut ldocs: vec[str] = vec[str]()
+    let mut rids: vec[str] = vec[str]()
+    let mut rdocs: vec[str] = vec[str]()
+    lids.push(row_id)
+    ldocs.push(doc)
+    rids.push("")
+    rdocs.push("")
+    let rs: SqlRowSet = SqlRowSet {
+        left_tbl: tbl, left_alias: "", right_tbl: "", right_alias: "",
+        left_ids: lids, left_docs: ldocs, right_ids: rids, right_docs: rdocs,
+    }
+    return sql_eval_where_row(rs, 0, where_raw)
+}
+
+fn sql_eval_having_row(col_names: vec[str], proj_items: vec[SqlProjItem], row_vals: vec[str], expr_in: str) -> bool {
+    let e: str = sql_strip_outer_parens(expr_in)
+    if str_len(e) == 0 { return true }
+    let or_parts: vec[str] = sql_split_logical_top(e, " OR ")
+    if or_parts.len() > 1 {
+        let mut i: i64 = 0
+        while i < or_parts.len() {
+            if sql_eval_having_row(col_names, proj_items, row_vals, or_parts[i]) {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+    let and_parts: vec[str] = sql_split_logical_top(e, " AND ")
+    if and_parts.len() > 1 {
+        let mut i: i64 = 0
+        while i < and_parts.len() {
+            if !sql_eval_having_row(col_names, proj_items, row_vals, and_parts[i]) {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+    let parts: vec[str] = sql_split_atom(e)
+    if parts.len() != 3 { return false }
+    let target_lhs: str = ascii_upper(str_trim(parts[0]))
+    let mut raw_v: str = "null"
+    let mut found: bool = false
+    let mut ci: i64 = 0
+    while ci < col_names.len() && !found {
+        if str_eq(ascii_upper(col_names[ci]), target_lhs) {
+            raw_v = row_vals[ci]
+            found = true
+        } else if ci < proj_items.len() && str_eq(ascii_upper(proj_items[ci].expr), target_lhs) {
+            raw_v = row_vals[ci]
+            found = true
+        }
+        ci = ci + 1
+    }
+    return sql_eval_atom_raw(raw_v, parts[1], parts[2])
+}
+
+fn sql_split_value_tuples(s: str) -> vec[str] {
+    let mut tuples: vec[str] = vec[str]()
+    let n: i64 = str_len(s)
+    let mut i: i64 = 0
+    let mut in_sq: bool = false
+    let mut in_dq: bool = false
+    while i < n {
+        let ch: str = str_slice(s, i, i + 1)
+        if str_eq(ch, "'") && !in_dq {
+            in_sq = !in_sq
+            i = i + 1
+        } else if str_eq(ch, "\"") && !in_sq {
+            in_dq = !in_dq
+            i = i + 1
+        } else if !in_sq && !in_dq && str_eq(ch, "(") {
+            let start: i64 = i + 1
+            let mut depth: i64 = 1
+            i = i + 1
+            while i < n && depth > 0 {
+                let c2: str = str_slice(s, i, i + 1)
+                if str_eq(c2, "'") && !in_dq {
+                    if in_sq && i + 1 < n && str_eq(str_slice(s, i + 1, i + 2), "'") {
+                        i = i + 2
+                    } else {
+                        in_sq = !in_sq
+                        i = i + 1
+                    }
+                } else if str_eq(c2, "\"") && !in_sq {
+                    in_dq = !in_dq
+                    i = i + 1
+                } else if !in_sq && !in_dq {
+                    if str_eq(c2, "(") { depth = depth + 1 }
+                    else if str_eq(c2, ")") { depth = depth - 1 }
+                    i = i + 1
+                } else {
+                    i = i + 1
+                }
+            }
+            if depth == 0 {
+                tuples.push(str_slice(s, start, i - 1))
+            }
+        } else {
+            i = i + 1
+        }
+    }
+    return tuples
+}
+
 fn sql_translate_insert(db: StrataDb, tenant: str, q: str, up: str) -> SqlExecResult
     uses [FS.Read, FS.Write, Clock]
 {
@@ -828,34 +1247,50 @@ fn sql_translate_insert(db: StrataDb, tenant: str, q: str, up: str) -> SqlExecRe
     if !str_starts_with(ascii_upper(rest), "VALUES") {
         return sql_err(db, 400, "42601", "expected VALUES clause in INSERT")
     }
-    let lp2: i64 = find_char(rest, "(", 0)
-    let rp2: i64 = find_char(rest, ")", lp2 + 1)
-    if lp2 < 0 || rp2 < 0 {
+    let mut after_vals: str = str_trim(str_slice(rest, 6, str_len(rest)))
+
+    // Optional UPSERT: ON CONFLICT [(col)] DO NOTHING | DO UPDATE SET ...
+    let mut has_conflict: bool = false
+    let mut conflict_col: str = "id"
+    let mut do_update: bool = false
+    let mut upd_keys: vec[str] = vec[str]()
+    let mut upd_exprs: vec[str] = vec[str]()
+    let oc_pos: i64 = sql_find_kw_outside_quotes(after_vals, " ON CONFLICT", 0)
+    if oc_pos >= 0 {
+        has_conflict = true
+        let oc_tail: str = str_trim(str_slice(after_vals, oc_pos + 12, str_len(after_vals)))
+        after_vals = str_trim(str_slice(after_vals, 0, oc_pos))
+        if str_starts_with(oc_tail, "(") {
+            let rp_c: i64 = find_char(oc_tail, ")", 1)
+            if rp_c > 1 {
+                conflict_col = sql_unquote(str_trim(str_slice(oc_tail, 1, rp_c)))
+            }
+        }
+        let oc_up: str = ascii_upper(oc_tail)
+        if str_contains(oc_up, "DO UPDATE SET ") {
+            do_update = true
+            let set_p: i64 = sql_find_kw_outside_quotes(oc_tail, " SET ", 0)
+            let set_raw: str = str_trim(str_slice(oc_tail, set_p + 5, str_len(oc_tail)))
+            let assigns: vec[str] = sql_split_csv(set_raw)
+            let mut ai: i64 = 0
+            while ai < assigns.len() {
+                let eq_p: i64 = find_char(assigns[ai], "=", 0)
+                if eq_p > 0 {
+                    upd_keys.push(sql_unquote(str_trim(str_slice(assigns[ai], 0, eq_p))))
+                    upd_exprs.push(str_trim(str_slice(assigns[ai], eq_p + 1, str_len(assigns[ai]))))
+                }
+                ai = ai + 1
+            }
+        }
+    }
+
+    let tuples: vec[str] = sql_split_value_tuples(after_vals)
+    if tuples.len() == 0 {
         return sql_err(db, 400, "42601", "expected parenthesized VALUES list")
     }
-    let vals_raw: str = str_slice(rest, lp2 + 1, rp2)
     let cols: vec[str] = sql_split_csv(cols_raw)
-    let vals: vec[str] = sql_split_csv(vals_raw)
-    if cols.len() == 0 || cols.len() != vals.len() {
-        return sql_err(db, 400, "42601", "INSERT column count does not match VALUES count")
-    }
-    let mut doc_id: str = ""
-    let mut j: str = "{"
-    let mut i: i64 = 0
-    while i < cols.len() {
-        let c: str = sql_unquote(cols[i])
-        let v_raw: str = vals[i]
-        let v_json: str = sql_scalar_to_json(v_raw)
-        if str_eq(ascii_upper(c), "ID") {
-            doc_id = sql_unquote(v_raw)
-        }
-        if i > 0 { j = str_concat(j, ",") }
-        j = str_concat(j, str_concat(json_quote(c), str_concat(":", v_json)))
-        i = i + 1
-    }
-    j = str_concat(j, "}")
-    if str_len(doc_id) == 0 {
-        doc_id = str_concat("r", i64_to_str(db.seq + 1))
+    if cols.len() == 0 {
+        return sql_err(db, 400, "42601", "empty column list in INSERT")
     }
     let mut db_cur: StrataDb = db
     if !strata_table_exists(db_cur, tenant, tbl) {
@@ -865,11 +1300,91 @@ fn sql_translate_insert(db: StrataDb, tenant: str, q: str, up: str) -> SqlExecRe
             Err(e) => { return sql_err(db_cur, 400, "42601", e) }
         }
     }
-    let ins: res[StrataDb, str] = strata_table_insert(db_cur, tenant, tbl, doc_id, j)
-    match ins {
-        Ok(next_db) => return sql_ok_tag(next_db, "INSERT", 1, str_concat(str_concat("{\"ok\":true,\"id\":", json_quote(doc_id)), "}")),
-        Err(e) => return sql_err(db_cur, 400, "22000", e),
+    let mut affected: i64 = 0
+    let mut last_id: str = ""
+    let mut ti: i64 = 0
+    while ti < tuples.len() {
+        let vals: vec[str] = sql_split_csv(tuples[ti])
+        if cols.len() != vals.len() {
+            return sql_err(db_cur, 400, "42601", "INSERT column count does not match VALUES count")
+        }
+        let mut doc_id: str = ""
+        let mut j: str = "{"
+        let mut i: i64 = 0
+        while i < cols.len() {
+            let c: str = sql_unquote(cols[i])
+            let v_raw: str = vals[i]
+            let v_json: str = sql_scalar_to_json(v_raw)
+            if str_eq(ascii_upper(c), "ID") {
+                doc_id = sql_unquote(v_raw)
+            }
+            if i > 0 { j = str_concat(j, ",") }
+            j = str_concat(j, str_concat(json_quote(c), str_concat(":", v_json)))
+            i = i + 1
+        }
+        j = str_concat(j, "}")
+        if str_len(doc_id) == 0 {
+            doc_id = str_concat("r", i64_to_str(db_cur.seq + 1))
+        }
+        last_id = doc_id
+
+        // Conflict resolution check
+        let mut existing_id: str = ""
+        if has_conflict {
+            if str_eq(ascii_upper(conflict_col), "ID") {
+                if strata_get(db_cur, tenant, table_row_key(tbl, doc_id)).is_some() {
+                    existing_id = doc_id
+                }
+            } else {
+                let cval: str = json_raw_to_plain(sql_get_doc_field_raw(j, doc_id, conflict_col))
+                let hits: vec[str] = strata_table_matching_ids(db_cur, tenant, tbl, conflict_col, "=", cval)
+                if hits.len() > 0 {
+                    existing_id = hits[0]
+                }
+            }
+        }
+
+        if str_len(existing_id) > 0 {
+            if do_update {
+                let old_doc: str = strata_get(db_cur, tenant, table_row_key(tbl, existing_id)).unwrap_or("{}")
+                let mut pkeys: vec[str] = vec[str]()
+                let mut pvals: vec[str] = vec[str]()
+                let mut ui: i64 = 0
+                while ui < upd_keys.len() {
+                    let rhs_raw: str = upd_exprs[ui]
+                    let rhs_up: str = ascii_upper(rhs_raw)
+                    pkeys.push(upd_keys[ui])
+                    if str_starts_with(rhs_up, "EXCLUDED.") {
+                        let ex_col: str = sql_unquote(str_slice(rhs_raw, 9, str_len(rhs_raw)))
+                        pvals.push(sql_get_doc_field_raw(j, doc_id, ex_col))
+                    } else {
+                        pvals.push(sql_scalar_to_json(rhs_raw))
+                    }
+                    ui = ui + 1
+                }
+                let merged: str = json_obj_merge(old_doc, pkeys, pvals)
+                let ur: res[StrataDb, str] = strata_update_doc(db_cur, tenant, tbl, existing_id, merged)
+                match ur {
+                    Ok(nd) => {
+                        db_cur = nd
+                        affected = affected + 1
+                    }
+                    Err(e) => return sql_err(db_cur, 400, "22000", e),
+                }
+            }
+        } else {
+            let ins: res[StrataDb, str] = strata_table_insert(db_cur, tenant, tbl, doc_id, j)
+            match ins {
+                Ok(nd) => {
+                    db_cur = nd
+                    affected = affected + 1
+                }
+                Err(e) => return sql_err(db_cur, 400, "22000", e),
+            }
+        }
+        ti = ti + 1
     }
+    return sql_ok_tag(db_cur, "INSERT", affected, str_concat(str_concat("{\"ok\":true,\"id\":", json_quote(last_id)), str_concat(",\"inserted\":", str_concat(i64_to_str(affected), "}"))))
 }
 
 fn sql_translate_update(db_in: StrataDb, tenant: str, q: str, up: str) -> SqlExecResult
@@ -913,11 +1428,25 @@ fn sql_translate_update(db_in: StrataDb, tenant: str, q: str, up: str) -> SqlExe
         patch_vals.push(val_json)
         ai = ai + 1
     }
-    let w: SqlWhere = sql_parse_where_clause(where_raw)
-    if !w.ok {
-        return sql_err(db, 400, "42601", w.err)
+    let mut ids: vec[str] = vec[str]()
+    if sql_is_simple_where(where_raw) {
+        let w: SqlWhere = sql_parse_where_clause(where_raw)
+        if !w.ok {
+            return sql_err(db, 400, "42601", w.err)
+        }
+        ids = strata_table_matching_ids(db, tenant, tbl, w.field, w.op, w.val)
+    } else {
+        let all_ids: vec[str] = strata_table_matching_ids(db, tenant, tbl, "", "=", "")
+        let mut wi: i64 = 0
+        while wi < all_ids.len() {
+            let rid: str = all_ids[wi]
+            let rdoc: str = strata_get(db, tenant, table_row_key(tbl, rid)).unwrap_or("{}")
+            if sql_eval_where_doc(tbl, rid, rdoc, where_raw) {
+                ids.push(rid)
+            }
+            wi = wi + 1
+        }
     }
-    let ids: vec[str] = strata_table_matching_ids(db, tenant, tbl, w.field, w.op, w.val)
     let mut updated: i64 = 0
     let mut i: i64 = 0
     while i < ids.len() {
@@ -958,11 +1487,25 @@ fn sql_translate_delete(db_in: StrataDb, tenant: str, q: str, up: str) -> SqlExe
         return sql_err(db, 404, "42P01", str_concat("table does not exist: ", tbl))
     }
     let where_raw: str = str_trim(str_slice(rest, w_pos + 7, str_len(rest)))
-    let w: SqlWhere = sql_parse_where_clause(where_raw)
-    if !w.ok {
-        return sql_err(db, 400, "42601", w.err)
+    let mut ids: vec[str] = vec[str]()
+    if sql_is_simple_where(where_raw) {
+        let w: SqlWhere = sql_parse_where_clause(where_raw)
+        if !w.ok {
+            return sql_err(db, 400, "42601", w.err)
+        }
+        ids = strata_table_matching_ids(db, tenant, tbl, w.field, w.op, w.val)
+    } else {
+        let all_ids: vec[str] = strata_table_matching_ids(db, tenant, tbl, "", "=", "")
+        let mut wi: i64 = 0
+        while wi < all_ids.len() {
+            let rid: str = all_ids[wi]
+            let rdoc: str = strata_get(db, tenant, table_row_key(tbl, rid)).unwrap_or("{}")
+            if sql_eval_where_doc(tbl, rid, rdoc, where_raw) {
+                ids.push(rid)
+            }
+            wi = wi + 1
+        }
     }
-    let ids: vec[str] = strata_table_matching_ids(db, tenant, tbl, w.field, w.op, w.val)
     let mut deleted: i64 = 0
     let mut i: i64 = 0
     while i < ids.len() {
@@ -1371,14 +1914,20 @@ fn sql_translate_select_from(db: StrataDb, tenant: str, q: str, up: str) -> SqlE
     if from_pos < 0 {
         return sql_err(db, 400, "42601", "unsupported SELECT statement")
     }
-    let proj_raw: str = str_trim(str_slice(q, 7, from_pos))
+    let mut proj_raw: str = str_trim(str_slice(q, 7, from_pos))
+    let mut is_distinct: bool = false
+    if str_starts_with(ascii_upper(proj_raw), "DISTINCT ") {
+        is_distinct = true
+        proj_raw = str_trim(str_slice(proj_raw, 9, str_len(proj_raw)))
+    }
     let mut after: str = str_trim(str_slice(q, from_pos + 6, str_len(q)))
 
-    // Parse OFFSET, LIMIT, ORDER BY, GROUP BY, WHERE outside quotes (right to left)
+    // Parse OFFSET, LIMIT, ORDER BY, HAVING, GROUP BY, WHERE outside quotes (right to left)
     let mut offset_val: i64 = 0
     let mut limit_val: i64 = 0
     let mut order_col: str = ""
     let mut order_desc: bool = false
+    let mut having_raw: str = ""
     let mut group_raw: str = ""
     let mut where_raw: str = ""
 
@@ -1405,6 +1954,11 @@ fn sql_translate_select_from(db: StrataDb, tenant: str, q: str, up: str) -> SqlE
         }
         after = str_trim(str_slice(after, 0, ord_pos))
     }
+    let hav_pos: i64 = sql_find_kw_outside_quotes(after, " HAVING ", 0)
+    if hav_pos >= 0 {
+        having_raw = str_trim(str_slice(after, hav_pos + 8, str_len(after)))
+        after = str_trim(str_slice(after, 0, hav_pos))
+    }
     let grp_pos: i64 = sql_find_kw_outside_quotes(after, " GROUP BY ", 0)
     if grp_pos >= 0 {
         group_raw = str_trim(str_slice(after, grp_pos + 10, str_len(after)))
@@ -1426,9 +1980,13 @@ fn sql_translate_select_from(db: StrataDb, tenant: str, q: str, up: str) -> SqlE
     if jspec.has_join && !strata_table_exists(db, tenant, jspec.right_tbl) {
         return sql_err(db, 404, "42P01", str_concat("table does not exist: ", jspec.right_tbl))
     }
-    let w: SqlWhere = sql_parse_where_clause(where_raw)
-    if !w.ok {
-        return sql_err(db, 400, "42601", w.err)
+    let simple_where: bool = sql_is_simple_where(where_raw)
+    let mut w: SqlWhere = SqlWhere { ok: true, field: "", op: "", val: "", err: "" }
+    if simple_where {
+        w = sql_parse_where_clause(where_raw)
+        if !w.ok {
+            return sql_err(db, 400, "42601", w.err)
+        }
     }
 
     // Materialize rows (single-table pushdown or nested-loop JOIN)
@@ -1438,15 +1996,31 @@ fn sql_translate_select_from(db: StrataDb, tenant: str, q: str, up: str) -> SqlE
     let mut right_docs: vec[str] = vec[str]()
 
     if !jspec.has_join {
-        let ids: vec[str] = strata_table_matching_ids(db, tenant, jspec.left_tbl, w.field, w.op, w.val)
-        let mut ri: i64 = 0
-        while ri < ids.len() {
-            let rid: str = ids[ri]
-            left_ids.push(rid)
-            left_docs.push(strata_get(db, tenant, table_row_key(jspec.left_tbl, rid)).unwrap_or("{}"))
-            right_ids.push("")
-            right_docs.push("")
-            ri = ri + 1
+        if simple_where {
+            let ids: vec[str] = strata_table_matching_ids(db, tenant, jspec.left_tbl, w.field, w.op, w.val)
+            let mut ri: i64 = 0
+            while ri < ids.len() {
+                let rid: str = ids[ri]
+                left_ids.push(rid)
+                left_docs.push(strata_get(db, tenant, table_row_key(jspec.left_tbl, rid)).unwrap_or("{}"))
+                right_ids.push("")
+                right_docs.push("")
+                ri = ri + 1
+            }
+        } else {
+            let ids: vec[str] = strata_table_matching_ids(db, tenant, jspec.left_tbl, "", "=", "")
+            let mut ri: i64 = 0
+            while ri < ids.len() {
+                let rid: str = ids[ri]
+                let rdoc: str = strata_get(db, tenant, table_row_key(jspec.left_tbl, rid)).unwrap_or("{}")
+                if sql_eval_where_doc(jspec.left_tbl, rid, rdoc, where_raw) {
+                    left_ids.push(rid)
+                    left_docs.push(rdoc)
+                    right_ids.push("")
+                    right_docs.push("")
+                }
+                ri = ri + 1
+            }
         }
     } else {
         let l_all: vec[str] = strata_table_matching_ids(db, tenant, jspec.left_tbl, "", "=", "")
@@ -1505,9 +2079,13 @@ fn sql_translate_select_from(db: StrataDb, tenant: str, q: str, up: str) -> SqlE
                 if str_len(l_join_val) > 0 && str_eq(l_join_val, r_join_val) {
                     matched_any = true
                     let mut keep: bool = true
-                    if str_len(w.field) > 0 {
-                        let wv: str = sql_row_get_raw(probe_lr, 0, w.field)
-                        keep = sql_where_matches_raw(wv, w.op, w.val)
+                    if str_len(where_raw) > 0 {
+                        if simple_where {
+                            let wv: str = sql_row_get_raw(probe_lr, 0, w.field)
+                            keep = sql_where_matches_raw(wv, w.op, w.val)
+                        } else {
+                            keep = sql_eval_where_row(probe_lr, 0, where_raw)
+                        }
                     }
                     if keep {
                         left_ids.push(lid)
@@ -1520,9 +2098,13 @@ fn sql_translate_select_from(db: StrataDb, tenant: str, q: str, up: str) -> SqlE
             }
             if !matched_any && str_eq(jspec.join_type, "LEFT") {
                 let mut keep_l: bool = true
-                if str_len(w.field) > 0 {
-                    let wv: str = sql_row_get_raw(probe_l, 0, w.field)
-                    keep_l = sql_where_matches_raw(wv, w.op, w.val)
+                if str_len(where_raw) > 0 {
+                    if simple_where {
+                        let wv: str = sql_row_get_raw(probe_l, 0, w.field)
+                        keep_l = sql_where_matches_raw(wv, w.op, w.val)
+                    } else {
+                        keep_l = sql_eval_where_row(probe_l, 0, where_raw)
+                    }
                 }
                 if keep_l {
                     left_ids.push(lid)
@@ -1701,7 +2283,9 @@ fn sql_translate_select_from(db: StrataDb, tenant: str, q: str, up: str) -> SqlE
                 }
                 pi = pi + 1
             }
-            out_mat.push(out_row)
+            if str_len(having_raw) == 0 || sql_eval_having_row(col_names, proj_items, out_row, having_raw) {
+                out_mat.push(out_row)
+            }
             gi = gi + 1
         }
 
@@ -1804,6 +2388,29 @@ fn sql_translate_select_from(db: StrataDb, tenant: str, q: str, up: str) -> SqlE
         }
         mat.push(row)
         ri = ri + 1
+    }
+    if is_distinct {
+        let mut uniq_mat: vec[vec[str]] = vec[vec[str]]()
+        let mut seen_rows: map[str, bool] = map[str, bool]()
+        let mut ui: i64 = 0
+        while ui < mat.len() {
+            let rcur: vec[str] = mat[ui]
+            let mut rkey: str = ""
+            let mut rk: i64 = 0
+            while rk < col_exprs.len() {
+                if rk > 0 { rkey = str_concat(rkey, "\u{1f}") }
+                rkey = str_concat(rkey, rcur[rk])
+                rk = rk + 1
+            }
+            if !seen_rows.has(rkey) {
+                let mut sm: map[str, bool] = seen_rows
+                sm.set(rkey, true)
+                seen_rows = sm
+                uniq_mat.push(rcur)
+            }
+            ui = ui + 1
+        }
+        mat = uniq_mat
     }
     if sort_idx >= 0 {
         mat = sql_sort_matrix(mat, sort_idx, order_desc)
@@ -1924,16 +2531,23 @@ pub fn sql_session_exec(sess_in: SqlTxSession, tenant: str, sql_raw: str) -> Sql
             let r: SqlExecResult = sql_ok_tag(sess.db, "BEGIN", 0, "ok")
             return SqlSessionExecResult { session: sess, status: r.status, body_json: r.body_json }
         }
-        let mut wal_snap: str = ""
-        if str_len(sess.db.wal_path) > 0 {
-            wal_snap = fs_read(sess.db.wal_path).unwrap_or("")
+        let mut staging_path: str = ""
+        let mut tx_db: StrataDb = sess.db
+        if str_len(sess.db.dir) > 0 && str_len(sess.db.wal_path) > 0 {
+            staging_path = str_concat(str_concat(sess.db.dir, "/tx_"), str_concat(i64_to_str(sess.db.next_tx_id), ".staging.wal"))
+            let _clr: res[i64, str] = fs_write_atomic(staging_path, "")
+            tx_db.wal_path = staging_path
+            tx_db.wal_valid_len = 0
+            tx_db.torn_tail = false
         }
+        let mut base_db: StrataDb = sess.db
+        base_db.next_tx_id = base_db.next_tx_id + 1
         sess = SqlTxSession {
-            db: sess.db,
+            db: tx_db,
             in_tx: true,
             tx_failed: false,
-            base_db: sess.db,
-            base_wal: wal_snap,
+            base_db: base_db,
+            base_wal: staging_path,
         }
         let r: SqlExecResult = sql_ok_tag(sess.db, "BEGIN", 0, "ok")
         return SqlSessionExecResult { session: sess, status: r.status, body_json: r.body_json }
@@ -1941,8 +2555,8 @@ pub fn sql_session_exec(sess_in: SqlTxSession, tenant: str, sql_raw: str) -> Sql
 
     if str_eq(up, "COMMIT") || str_eq(up, "END") {
         if sess.in_tx && sess.tx_failed {
-            if str_len(sess.base_db.wal_path) > 0 {
-                let _w: res[i64, str] = fs_write_atomic(sess.base_db.wal_path, sess.base_wal)
+            if str_len(sess.base_wal) > 0 {
+                let _clr: res[i64, str] = fs_write_atomic(sess.base_wal, "")
             }
             sess = SqlTxSession {
                 db: sess.base_db,
@@ -1954,11 +2568,26 @@ pub fn sql_session_exec(sess_in: SqlTxSession, tenant: str, sql_raw: str) -> Sql
             let r: SqlExecResult = sql_ok_tag(sess.db, "ROLLBACK", 0, "ok")
             return SqlSessionExecResult { session: sess, status: r.status, body_json: r.body_json }
         }
+        let mut committed_db: StrataDb = sess.db
+        if sess.in_tx {
+            let mut appended_len: i64 = 0
+            if str_len(sess.base_wal) > 0 && fs_exists(sess.base_wal) {
+                let tx_buf: str = fs_read(sess.base_wal).unwrap_or("")
+                appended_len = str_len(tx_buf)
+                if appended_len > 0 {
+                    let _ap: res[i64, str] = fs_append(sess.base_db.wal_path, tx_buf)
+                }
+                let _clr: res[i64, str] = fs_write_atomic(sess.base_wal, "")
+            }
+            committed_db.wal_path = sess.base_db.wal_path
+            committed_db.wal_valid_len = sess.base_db.wal_valid_len + appended_len
+            committed_db.next_tx_id = sess.base_db.next_tx_id
+        }
         sess = SqlTxSession {
-            db: sess.db,
+            db: committed_db,
             in_tx: false,
             tx_failed: false,
-            base_db: sess.db,
+            base_db: committed_db,
             base_wal: "",
         }
         let r: SqlExecResult = sql_ok_tag(sess.db, "COMMIT", 0, "ok")
@@ -1967,8 +2596,8 @@ pub fn sql_session_exec(sess_in: SqlTxSession, tenant: str, sql_raw: str) -> Sql
 
     if str_eq(up, "ROLLBACK") || str_eq(up, "ABORT") {
         if sess.in_tx {
-            if str_len(sess.base_db.wal_path) > 0 {
-                let _w: res[i64, str] = fs_write_atomic(sess.base_db.wal_path, sess.base_wal)
+            if str_len(sess.base_wal) > 0 {
+                let _clr: res[i64, str] = fs_write_atomic(sess.base_wal, "")
             }
             sess = SqlTxSession {
                 db: sess.base_db,

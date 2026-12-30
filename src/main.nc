@@ -967,3 +967,169 @@ pub fn test_sql_group_by_aggregates() uses [FS.Read, FS.Write, Clock] {
     assert(str_contains(jg.body_json, "[\"Alice\",\"2\",\"200\"]"))
     assert(str_contains(jg.body_json, "[\"Bob\",\"1\",\"40\"]"))
 }
+
+
+pub fn test_sql_complex_where_operators() uses [FS.Read, FS.Write, Clock] {
+    let dir: str = str_concat("/tmp/strata_test_sql_cwhere_", i64_to_str(clock_now_ms()))
+    let mut db: StrataDb = strata_open(dir).unwrap_or(strata_empty_db(dir))
+    db = strata_exec_sql(db, "t1", "INSERT INTO items (id, name, cat, price, note) VALUES ('i1', 'Alpha Pro', 'hw', 100, 'ok'), ('i2', 'Beta Lite', 'sw', 50, NULL), ('i3', 'Gamma Pro', 'hw', 250, 'vip'), ('i4', 'Delta', 'svc', 150, 'ok');").db
+
+    let r_and_or: SqlExecResult = strata_exec_sql(db, "t1", "SELECT id FROM items WHERE (cat = 'hw' AND price >= 100) OR name = 'Delta' ORDER BY id ASC;")
+    assert(r_and_or.status == 200)
+    assert(str_contains(r_and_or.body_json, "\"row_count\":3"))
+    assert(str_contains(r_and_or.body_json, "i1"))
+    assert(str_contains(r_and_or.body_json, "i3"))
+    assert(str_contains(r_and_or.body_json, "i4"))
+
+    let r_in: SqlExecResult = strata_exec_sql(db, "t1", "SELECT id FROM items WHERE cat IN ('sw', 'svc') ORDER BY id ASC;")
+    assert(r_in.status == 200)
+    assert(str_contains(r_in.body_json, "\"row_count\":2"))
+    assert(str_contains(r_in.body_json, "i2"))
+    assert(str_contains(r_in.body_json, "i4"))
+
+    let r_like: SqlExecResult = strata_exec_sql(db, "t1", "SELECT id FROM items WHERE name LIKE '%Pro' ORDER BY id ASC;")
+    assert(r_like.status == 200)
+    assert(str_contains(r_like.body_json, "\"row_count\":2"))
+    assert(str_contains(r_like.body_json, "i1"))
+    assert(str_contains(r_like.body_json, "i3"))
+
+    let r_null: SqlExecResult = strata_exec_sql(db, "t1", "SELECT id FROM items WHERE note IS NULL;")
+    assert(r_null.status == 200)
+    assert(str_contains(r_null.body_json, "\"row_count\":1"))
+    assert(str_contains(r_null.body_json, "i2"))
+
+    let r_nnull: SqlExecResult = strata_exec_sql(db, "t1", "SELECT id FROM items WHERE note IS NOT NULL;")
+    assert(r_nnull.status == 200)
+    assert(str_contains(r_nnull.body_json, "\"row_count\":3"))
+
+    let r_btw: SqlExecResult = strata_exec_sql(db, "t1", "SELECT id FROM items WHERE price BETWEEN 100 AND 200 ORDER BY id ASC;")
+    assert(r_btw.status == 200)
+    assert(str_contains(r_btw.body_json, "\"row_count\":2"))
+    assert(str_contains(r_btw.body_json, "i1"))
+    assert(str_contains(r_btw.body_json, "i4"))
+}
+
+
+pub fn test_sql_distinct_having_upsert_multirow() uses [FS.Read, FS.Write, Clock] {
+    let dir: str = str_concat("/tmp/strata_test_sql_upsert_", i64_to_str(clock_now_ms()))
+    let mut db: StrataDb = strata_open(dir).unwrap_or(strata_empty_db(dir))
+
+    let ins: SqlExecResult = strata_exec_sql(db, "t1", "INSERT INTO orders (id, dept, amount) VALUES ('o1', 'eng', 100), ('o2', 'eng', 200), ('o3', 'ops', 40), ('o4', 'hr', 30);")
+    db = ins.db
+    assert(ins.status == 200)
+    assert(str_contains(ins.body_json, "\"row_count\":4"))
+
+    // DISTINCT
+    let d: SqlExecResult = strata_exec_sql(db, "t1", "SELECT DISTINCT dept FROM orders ORDER BY dept ASC;")
+    assert(d.status == 200)
+    assert(str_contains(d.body_json, "\"row_count\":3"))
+
+    // HAVING
+    let h: SqlExecResult = strata_exec_sql(db, "t1", "SELECT dept, SUM(amount) AS total FROM orders GROUP BY dept HAVING total >= 100;")
+    assert(h.status == 200)
+    assert(str_contains(h.body_json, "\"row_count\":1"))
+    assert(str_contains(h.body_json, "eng"))
+    assert(!str_contains(h.body_json, "ops"))
+
+    // UPSERT DO NOTHING
+    let u1: SqlExecResult = strata_exec_sql(db, "t1", "INSERT INTO orders (id, dept, amount) VALUES ('o1', 'eng', 999) ON CONFLICT (id) DO NOTHING;")
+    db = u1.db
+    assert(u1.status == 200)
+    let c1: SqlExecResult = strata_exec_sql(db, "t1", "SELECT amount FROM orders WHERE id = 'o1';")
+    assert(str_contains(c1.body_json, "100"))
+
+    // UPSERT DO UPDATE SET ... EXCLUDED.amount
+    let u2: SqlExecResult = strata_exec_sql(db, "t1", "INSERT INTO orders (id, dept, amount) VALUES ('o1', 'eng', 555) ON CONFLICT (id) DO UPDATE SET amount = EXCLUDED.amount;")
+    db = u2.db
+    assert(u2.status == 200)
+    let c2: SqlExecResult = strata_exec_sql(db, "t1", "SELECT amount FROM orders WHERE id = 'o1';")
+    assert(str_contains(c2.body_json, "555"))
+}
+
+
+pub fn test_sql_buffered_tx_rollback_preserves_wal() uses [FS.Read, FS.Write, Clock] {
+    let dir: str = str_concat("/tmp/strata_test_buf_tx_", i64_to_str(clock_now_ms()))
+    let mut db: StrataDb = strata_open(dir).unwrap_or(strata_empty_db(dir))
+    db = strata_exec_sql(db, "t1", "INSERT INTO ledger (id, val) VALUES ('k1', 10);").db
+    let wal_before: str = fs_read(db.wal_path).unwrap_or("")
+    assert(str_len(wal_before) > 0)
+
+    let mut sess: SqlTxSession = sql_session_new(db)
+    sess = sql_session_exec(sess, "t1", "BEGIN;").session
+    sess = sql_session_exec(sess, "t1", "INSERT INTO ledger (id, val) VALUES ('k2', 99);").session
+    // Main WAL on disk must be completely untouched while transaction is uncommitted
+    let wal_mid: str = fs_read(db.wal_path).unwrap_or("")
+    assert(str_eq(wal_before, wal_mid))
+
+    sess = sql_session_exec(sess, "t1", "ROLLBACK;").session
+    let wal_after_rb: str = fs_read(db.wal_path).unwrap_or("")
+    assert(str_eq(wal_before, wal_after_rb))
+    let vr_rb: VerifyResult = strata_verify_on_disk(sess.db)
+    assert(vr_rb.ok)
+
+    sess = sql_session_exec(sess, "t1", "BEGIN;").session
+    sess = sql_session_exec(sess, "t1", "INSERT INTO ledger (id, val) VALUES ('k3', 77);").session
+    sess = sql_session_exec(sess, "t1", "COMMIT;").session
+    let vr_c: VerifyResult = strata_verify_on_disk(sess.db)
+    assert(vr_c.ok)
+    let reopened: StrataDb = strata_open(dir).unwrap_or(strata_empty_db(dir))
+    let check: SqlExecResult = strata_exec_sql(reopened, "t1", "SELECT id FROM ledger ORDER BY id ASC;")
+    assert(str_contains(check.body_json, "\"row_count\":2"))
+    assert(str_contains(check.body_json, "k3"))
+    assert(!str_contains(check.body_json, "k2"))
+}
+
+
+pub fn test_vector_cache_and_metadata_filter() uses [FS.Read, FS.Write, Clock] {
+    let dir: str = str_concat("/tmp/strata_test_vec_filter_", i64_to_str(clock_now_ms()))
+    let mut db: StrataDb = strata_open(dir).unwrap_or(strata_empty_db(dir))
+    db = strata_vec_put(db, "t1", "v1", "1.0,0.0,0.0", "{\"tag\":\"alpha\"}").unwrap_or(db)
+    db = strata_vec_put(db, "t1", "v2", "0.95,0.05,0.0", "{\"tag\":\"beta\"}").unwrap_or(db)
+    db = strata_vec_put(db, "t1", "v3", "0.8,0.2,0.0", "{\"tag\":\"alpha\"}").unwrap_or(db)
+
+    let unfiltered: NqlExecResult = strata_exec_nql(db, "t1", "VEC SEARCH 1.0,0.0,0.0 TOP 2")
+    assert(unfiltered.res.ok)
+    assert(str_contains(unfiltered.res.body_json, "v1"))
+    assert(str_contains(unfiltered.res.body_json, "v2"))
+
+    let filtered: NqlExecResult = strata_exec_nql(db, "t1", "VEC SEARCH 1.0,0.0,0.0 TOP 2 WHERE tag = alpha")
+    assert(filtered.res.ok)
+    assert(str_contains(filtered.res.body_json, "v1"))
+    assert(str_contains(filtered.res.body_json, "v3"))
+    assert(!str_contains(filtered.res.body_json, "v2"))
+
+    // Verify vector cache survives compaction + reopen
+    db = strata_compact(db).unwrap_or(db)
+    let reopened: StrataDb = strata_open(dir).unwrap_or(strata_empty_db(dir))
+    let f2: NqlExecResult = strata_exec_nql(reopened, "t1", "VEC SEARCH 1.0,0.0,0.0 TOP 1 WHERE tag = beta")
+    assert(f2.res.ok)
+    assert(str_contains(f2.res.body_json, "v2"))
+}
+
+
+pub fn test_http_metrics_and_multi_query_params() uses [FS.Read, FS.Write, Clock] {
+    let dir: str = str_concat("/tmp/strata_test_http_metrics_", i64_to_str(clock_now_ms()))
+    let mut db: StrataDb = strata_open(dir).unwrap_or(strata_empty_db(dir))
+    db = strata_put(db, "org2", "hello", "world", 0).unwrap_or(db)
+
+    let m_unauth: HttpDispatchResult = strata_http_dispatch_auth(db, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n", "secret")
+    assert(str_contains(m_unauth.response, "401"))
+
+    let m_ok: HttpDispatchResult = strata_http_dispatch_auth(db, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\n\r\n", "secret")
+    assert(str_contains(m_ok.response, "200"))
+    assert(str_contains(m_ok.response, "text/plain"))
+    assert(str_contains(m_ok.response, "strata_seq 1"))
+    assert(str_contains(m_ok.response, "strata_live_keys 1"))
+
+    // Multi-param query string (order independent)
+    assert(str_eq(http_query_param("/replicate?since=5&tenant=org2", "tenant", "default"), "org2"))
+    assert(str_eq(http_query_param("/replicate?since=5&tenant=org2", "since", "0"), "5"))
+
+    // Edge-case malformed SQL inputs should return error JSON without panicking
+    let bad1: SqlExecResult = strata_exec_sql(db, "org2", "   ; ;  ")
+    assert(bad1.status == 200)
+    let bad2: SqlExecResult = strata_exec_sql(db, "org2", "SELECT FROM")
+    assert(bad2.status == 400)
+    let bad3: SqlExecResult = strata_exec_sql(db, "org2", "INSERT INTO t VALUES")
+    assert(bad3.status == 400)
+}

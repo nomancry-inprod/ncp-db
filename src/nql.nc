@@ -560,14 +560,43 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
         let sp1: i64 = next_space(rest, 0)
         let mut qcsv: str = rest
         let mut top_k: i64 = 5
+        let mut filter_field: str = ""
+        let mut filter_val: str = ""
         if sp1 >= 0 {
             qcsv = str_slice(rest, 0, sp1)
-            let r2: str = str_trim(str_slice(rest, sp1 + 1, str_len(rest)))
+            let mut r2: str = str_trim(str_slice(rest, sp1 + 1, str_len(rest)))
+            let mut wpos: i64 = -1
+            let r2_len: i64 = str_len(r2)
+            let mut wi: i64 = 0
+            while wi + 7 <= r2_len && wpos < 0 {
+                if str_eq(str_slice(r2, wi, wi + 7), " WHERE ") {
+                    wpos = wi
+                }
+                wi = wi + 1
+            }
+            if wpos >= 0 {
+                let wpart: str = str_trim(str_slice(r2, wpos + 7, str_len(r2)))
+                r2 = str_trim(str_slice(r2, 0, wpos))
+                let eqp: i64 = find_char(wpart, "=", 0)
+                if eqp > 0 {
+                    filter_field = str_trim(str_slice(wpart, 0, eqp))
+                    let fv: str = str_trim(str_slice(wpart, eqp + 1, str_len(wpart)))
+                    filter_val = fv
+                    let flen: i64 = str_len(fv)
+                    if flen >= 2 {
+                        let c0: str = str_slice(fv, 0, 1)
+                        let c1: str = str_slice(fv, flen - 1, flen)
+                        if (str_eq(c0, "\"") && str_eq(c1, "\"")) || (str_eq(c0, "'") && str_eq(c1, "'")) {
+                            filter_val = str_slice(fv, 1, flen - 1)
+                        }
+                    }
+                }
+            }
             if str_starts_with(r2, "TOP ") {
                 top_k = parse_i64(str_slice(r2, 4, str_len(r2)))
             }
         }
-        let hits: str = strata_vec_search_json(db, tenant, qcsv, top_k)
+        let hits: str = strata_vec_search_filtered_json(db, tenant, qcsv, top_k, filter_field, filter_val)
         return q_ok(db, str_concat(str_concat("{\"ok\":true,\"hits\":", hits), "}"))
     }
 

@@ -80,4 +80,9 @@ pub struct StrataDb {
     wal_valid_len: i64,
     next_tx_id: i64,
     key_filter: BloomFilter,
+    keys_vec: vec[str],
+    vec_ids_vec: vec[str],
+    vec_f64_cache: map[str, vec[f64]],
+    table_set: map[str, bool],
+    index_set: map[str, bool],
 }
