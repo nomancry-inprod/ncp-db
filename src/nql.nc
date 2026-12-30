@@ -4,7 +4,7 @@ import types
 import merkle
 import engine
 
-// StrataQL (Phase 2) — Multi-model query language for Strata.
+// NcpDbQL (Phase 2) — Multi-model query language for ncp-db.
 //
 // Supported commands:
 //   PUT <key> <value>
@@ -31,7 +31,7 @@ import engine
 //   STATS
 
 pub struct NqlExecResult {
-    db: StrataDb,
+    db: NcpDb,
     res: QueryResult,
 }
 
@@ -43,14 +43,14 @@ pub struct ParsedWhere {
     offset: i64,
 }
 
-pub fn q_ok(db: StrataDb, body_json: str) -> NqlExecResult {
+pub fn q_ok(db: NcpDb, body_json: str) -> NqlExecResult {
     return NqlExecResult {
         db: db,
         res: QueryResult { ok: true, status: 200, body_json: body_json, err: "" },
     }
 }
 
-pub fn q_err(db: StrataDb, status: i64, msg: str) -> NqlExecResult {
+pub fn q_err(db: NcpDb, status: i64, msg: str) -> NqlExecResult {
     let body: str = str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(msg)), "}")
     return NqlExecResult {
         db: db,
@@ -130,7 +130,7 @@ pub fn parse_select_clause(clause: str) -> ParsedWhere {
     return ParsedWhere { field: field, op: op, val: val, limit: lo.limit, offset: lo.offset }
 }
 
-pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResult
+pub fn ncp_db_exec_nql(db: NcpDb, tenant: str, query_raw: str) -> NqlExecResult
     uses [FS.Read, FS.Write, Clock]
 {
     let q: str = str_trim(query_raw)
@@ -139,7 +139,7 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
     }
 
     if str_eq(q, "STATS") {
-        let st: DbStats = strata_stats(db)
+        let st: DbStats = ncp_db_stats(db)
         let mut j: str = "{\"ok\":true,\"seq\":"
         j = str_concat(j, i64_to_str(st.seq))
         j = str_concat(j, ",\"live_keys\":")
@@ -161,12 +161,12 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
     }
 
     if str_eq(q, "INDEXES") {
-        let arr: str = strata_list_indexes_json(db, tenant)
+        let arr: str = ncp_db_list_indexes_json(db, tenant)
         return q_ok(db, str_concat(str_concat("{\"ok\":true,\"indexes\":", arr), "}"))
     }
 
     if str_eq(q, "GC TTL") {
-        let g: GcResult = strata_gc_ttl(db)
+        let g: GcResult = ncp_db_gc_ttl(db)
         if str_len(g.err) > 0 {
             return q_err(g.db, 500, g.err)
         }
@@ -179,13 +179,13 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
 
     if str_starts_with(q, "REPLICATE FROM ") {
         let since_seq: i64 = parse_i64(str_trim(str_slice(q, 15, str_len(q))))
-        let body: str = strata_replicate_since_json(db, since_seq)
+        let body: str = ncp_db_replicate_since_json(db, since_seq)
         return q_ok(db, body)
     }
 
     if str_starts_with(q, "IMPORT ") {
         let bundle: str = str_trim(str_slice(q, 7, str_len(q)))
-        let imp: ImportResult = strata_import_json(db, tenant, bundle)
+        let imp: ImportResult = ncp_db_import_json(db, tenant, bundle)
         if !imp.ok {
             return q_err(imp.db, 400, imp.err)
         }
@@ -197,12 +197,12 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
     }
 
     if str_eq(q, "EXPORT") {
-        let body: str = strata_export_json(db, tenant)
+        let body: str = ncp_db_export_json(db, tenant)
         return q_ok(db, body)
     }
 
     if str_eq(q, "VERIFY") {
-        let vr: VerifyResult = strata_verify_on_disk(db)
+        let vr: VerifyResult = ncp_db_verify_on_disk(db)
         let mut j: str = "{\"ok\":"
         j = str_concat(j, json_encode_bool(vr.ok))
         j = str_concat(j, ",\"checked_frames\":")
@@ -222,10 +222,10 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
     }
 
     if str_eq(q, "COMPACT") {
-        let cr: res[StrataDb, str] = strata_compact(db)
+        let cr: res[NcpDb, str] = ncp_db_compact(db)
         match cr {
             Ok(next_db) => {
-                let st: DbStats = strata_stats(next_db)
+                let st: DbStats = ncp_db_stats(next_db)
                 let j: str = str_concat(
                     str_concat("{\"ok\":true,\"compacted_seq\":", i64_to_str(st.seq)),
                     str_concat(",\"merkle_root\":", str_concat(json_quote(st.merkle_root), "}"))
@@ -244,7 +244,7 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
         }
         let key: str = str_slice(rest, 0, sp)
         let val: str = str_trim(str_slice(rest, sp + 1, str_len(rest)))
-        let wr: res[StrataDb, str] = strata_put(db, tenant, key, val, 0)
+        let wr: res[NcpDb, str] = ncp_db_put(db, tenant, key, val, 0)
         match wr {
             Ok(next_db) => {
                 let j: str = str_concat(
@@ -267,7 +267,7 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
         if sp2 < 0 { return q_err(db, 400, "syntax: PUTEX <key> <ttl_ms> <value>") }
         let ttl_ms: i64 = parse_i64(str_slice(rest2, 0, sp2))
         let val: str = str_trim(str_slice(rest2, sp2 + 1, str_len(rest2)))
-        let wr: res[StrataDb, str] = strata_put(db, tenant, key, val, ttl_ms)
+        let wr: res[NcpDb, str] = ncp_db_put(db, tenant, key, val, ttl_ms)
         match wr {
             Ok(next_db) => {
                 let j: str = str_concat(
@@ -282,7 +282,7 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
 
     if str_starts_with(q, "GET ") {
         let key: str = str_trim(str_slice(q, 4, str_len(q)))
-        let got: opt[str] = strata_get(db, tenant, key)
+        let got: opt[str] = ncp_db_get(db, tenant, key)
         match got {
             Some(v) => {
                 let j: str = str_concat(
@@ -300,7 +300,7 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
 
     if str_starts_with(q, "DEL ") {
         let key: str = str_trim(str_slice(q, 4, str_len(q)))
-        let wr: res[StrataDb, str] = strata_del(db, tenant, key)
+        let wr: res[NcpDb, str] = ncp_db_del(db, tenant, key)
         match wr {
             Ok(next_db) => {
                 let j: str = str_concat(
@@ -335,7 +335,7 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
                 }
             }
         }
-        let arr: str = strata_scan_paged_json(db, tenant, prefix, lim, off)
+        let arr: str = ncp_db_scan_paged_json(db, tenant, prefix, lim, off)
         return q_ok(db, str_concat(str_concat("{\"ok\":true,\"items\":", arr), "}"))
     }
 
@@ -349,7 +349,7 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
             return q_err(db, 400, "syntax: AS OF <seq> GET <key>")
         }
         let key: str = str_trim(str_slice(rest2, 4, str_len(rest2)))
-        let got: opt[str] = strata_get_as_of(db, tenant, key, target_seq)
+        let got: opt[str] = ncp_db_get_as_of(db, tenant, key, target_seq)
         match got {
             Some(v) => {
                 let mut j: str = "{\"ok\":true,\"as_of\":"
@@ -371,17 +371,17 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
 
     if str_starts_with(q, "HISTORY ") {
         let key: str = str_trim(str_slice(q, 8, str_len(q)))
-        let arr: str = strata_history_json(db, tenant, key)
+        let arr: str = ncp_db_history_json(db, tenant, key)
         return q_ok(db, str_concat(str_concat("{\"ok\":true,\"history\":", arr), "}"))
     }
 
     if str_starts_with(q, "PROOF ") {
         let target_seq: i64 = parse_i64(str_trim(str_slice(q, 6, str_len(q))))
-        let proof: str = strata_proof_for_seq(db, target_seq)
+        let proof: str = ncp_db_proof_for_seq(db, target_seq)
         if str_len(proof) == 0 {
             return q_err(db, 404, "sequence not in active WAL window")
         }
-        let root: str = strata_merkle_root_of(db)
+        let root: str = ncp_db_merkle_root_of(db)
         let j: str = str_concat(
             str_concat("{\"ok\":true,\"seq\":", i64_to_str(target_seq)),
             str_concat(",\"merkle_root\":", str_concat(json_quote(root), str_concat(",\"proof\":", str_concat(json_quote(proof), "}"))))
@@ -391,7 +391,7 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
 
     if str_starts_with(q, "DROP TABLE ") {
         let tbl: str = str_trim(str_slice(q, 11, str_len(q)))
-        let wr: res[StrataDb, str] = strata_drop_table(db, tenant, tbl)
+        let wr: res[NcpDb, str] = ncp_db_drop_table(db, tenant, tbl)
         match wr {
             Ok(next_db) => return q_ok(next_db, str_concat(str_concat("{\"ok\":true,\"dropped\":", json_quote(tbl)), "}")),
             Err(e) => return q_err(db, 400, e),
@@ -399,7 +399,7 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
     }
     if str_starts_with(q, "CREATE TABLE ") {
         let tbl: str = str_trim(str_slice(q, 13, str_len(q)))
-        let wr: res[StrataDb, str] = strata_create_table(db, tenant, tbl)
+        let wr: res[NcpDb, str] = ncp_db_create_table(db, tenant, tbl)
         match wr {
             Ok(next_db) => {
                 return q_ok(next_db, str_concat(str_concat("{\"ok\":true,\"table\":", json_quote(tbl)), "}"))
@@ -414,7 +414,7 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
         if sp < 0 { return q_err(db, 400, "syntax: CREATE INDEX <table> <field>") }
         let tbl: str = str_slice(rest, 0, sp)
         let field: str = str_trim(str_slice(rest, sp + 1, str_len(rest)))
-        let wr: res[StrataDb, str] = strata_create_index(db, tenant, tbl, field)
+        let wr: res[NcpDb, str] = ncp_db_create_index(db, tenant, tbl, field)
         match wr {
             Ok(next_db) => {
                 let mut j: str = "{\"ok\":true,\"index\":"
@@ -432,7 +432,7 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
         if sp < 0 { return q_err(db, 400, "syntax: DROP INDEX <table> <field>") }
         let tbl: str = str_slice(rest, 0, sp)
         let field: str = str_trim(str_slice(rest, sp + 1, str_len(rest)))
-        let wr: res[StrataDb, str] = strata_drop_index(db, tenant, tbl, field)
+        let wr: res[NcpDb, str] = ncp_db_drop_index(db, tenant, tbl, field)
         match wr {
             Ok(next_db) => {
                 let mut j: str = "{\"ok\":true,\"dropped\":"
@@ -458,7 +458,7 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
         let r4: str = str_trim(str_slice(r3, sp2 + 1, str_len(r3)))
         if !str_starts_with(r4, "VALUE ") { return q_err(db, 400, "missing VALUE clause") }
         let doc: str = str_trim(str_slice(r4, 6, str_len(r4)))
-        let wr: res[StrataDb, str] = strata_table_insert(db, tenant, tbl, id, doc)
+        let wr: res[NcpDb, str] = ncp_db_table_insert(db, tenant, tbl, id, doc)
         match wr {
             Ok(next_db) => {
                 let j: str = str_concat(
@@ -479,7 +479,7 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
         let r2: str = str_trim(str_slice(rest, sp1 + 1, str_len(rest)))
         if !str_starts_with(r2, "ID ") { return q_err(db, 400, "missing ID clause") }
         let id: str = str_trim(str_slice(r2, 3, str_len(r2)))
-        let wr: res[StrataDb, str] = strata_table_delete(db, tenant, tbl, id)
+        let wr: res[NcpDb, str] = ncp_db_table_delete(db, tenant, tbl, id)
         match wr {
             Ok(next_db) => return q_ok(next_db, str_concat(str_concat("{\"ok\":true,\"deleted\":", json_quote(id)), "}")),
             Err(e) => return q_err(db, 400, e),
@@ -496,7 +496,7 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
             clause = str_trim(str_slice(rest, sp1 + 1, str_len(rest)))
         }
         let pw: ParsedWhere = parse_select_clause(clause)
-        let out: SelectOutcome = strata_table_select_op(db, tenant, tbl, pw.field, pw.op, pw.val, 0, 0)
+        let out: SelectOutcome = ncp_db_table_select_op(db, tenant, tbl, pw.field, pw.op, pw.val, 0, 0)
         let mut j: str = "{\"ok\":true,\"count\":"
         j = str_concat(j, i64_to_str(out.count))
         j = str_concat(j, ",\"used_index\":")
@@ -515,7 +515,7 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
             clause = str_trim(str_slice(rest, sp1 + 1, str_len(rest)))
         }
         let pw: ParsedWhere = parse_select_clause(clause)
-        let out: SelectOutcome = strata_table_select_op(db, tenant, tbl, pw.field, pw.op, pw.val, pw.limit, pw.offset)
+        let out: SelectOutcome = ncp_db_table_select_op(db, tenant, tbl, pw.field, pw.op, pw.val, pw.limit, pw.offset)
         let mut j: str = "{\"ok\":true,\"used_index\":"
         j = str_concat(j, json_encode_bool(out.used_index))
         j = str_concat(j, ",\"total\":")
@@ -542,7 +542,7 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
                 meta = str_trim(str_slice(r3, 5, str_len(r3)))
             }
         }
-        let wr: res[StrataDb, str] = strata_vec_put(db, tenant, id, vcsv, meta)
+        let wr: res[NcpDb, str] = ncp_db_vec_put(db, tenant, id, vcsv, meta)
         match wr {
             Ok(next_db) => {
                 let j: str = str_concat(
@@ -596,9 +596,9 @@ pub fn strata_exec_nql(db: StrataDb, tenant: str, query_raw: str) -> NqlExecResu
                 top_k = parse_i64(str_slice(r2, 4, str_len(r2)))
             }
         }
-        let hits: str = strata_vec_search_filtered_json(db, tenant, qcsv, top_k, filter_field, filter_val)
+        let hits: str = ncp_db_vec_search_filtered_json(db, tenant, qcsv, top_k, filter_field, filter_val)
         return q_ok(db, str_concat(str_concat("{\"ok\":true,\"hits\":", hits), "}"))
     }
 
-    return q_err(db, 400, "unknown StrataQL command")
+    return q_err(db, 400, "unknown NcpDbQL command")
 }

@@ -6,7 +6,7 @@ import engine
 import nql
 import vector
 
-// Strata SQL Compatibility Layer (v0.9.0 — Transactions, JOIN, GROUP BY & Aggregates).
+// ncp-db SQL Compatibility Layer (v0.9.0 — Transactions, JOIN, GROUP BY & Aggregates).
 // - Full SQL CRUD/DDL: CREATE TABLE [IF NOT EXISTS], DROP TABLE [IF EXISTS],
 //   INSERT INTO, SELECT [cols|*] ... [WHERE ...] [ORDER BY ... [ASC|DESC]]
 //   [LIMIT n] [OFFSET m], UPDATE ... SET ... [WHERE ...], DELETE FROM ... WHERE ...,
@@ -16,19 +16,19 @@ import vector
 //   pg_catalog.pg_tables, pg_catalog.pg_indexes, pg_catalog.pg_namespace,
 //   pg_catalog.pg_database, pg_catalog.pg_type, pg_catalog.pg_attribute,
 //   information_schema.tables, information_schema.columns, information_schema.schemata.
-// - Transparent fallback to native StrataQL commands.
+// - Transparent fallback to native NcpDbQL commands.
 
 pub struct SqlExecResult {
-    db: StrataDb,
+    db: NcpDb,
     status: i64,
     body_json: str,
 }
 
 pub struct SqlTxSession {
-    db: StrataDb,
+    db: NcpDb,
     in_tx: bool,
     tx_failed: bool,
-    base_db: StrataDb,
+    base_db: NcpDb,
     base_wal: str,
 }
 
@@ -38,7 +38,7 @@ pub struct SqlSessionExecResult {
     body_json: str,
 }
 
-pub fn sql_session_new(db: StrataDb) -> SqlTxSession {
+pub fn sql_session_new(db: NcpDb) -> SqlTxSession {
     return SqlTxSession {
         db: db,
         in_tx: false,
@@ -56,7 +56,7 @@ pub fn sql_session_tx_status(sess: SqlTxSession) -> str {
     return "49"
 }
 
-pub fn sql_session_close_abort(sess: SqlTxSession) -> StrataDb
+pub fn sql_session_close_abort(sess: SqlTxSession) -> NcpDb
     uses [FS.Write]
 {
     if sess.in_tx {
@@ -297,7 +297,7 @@ fn sql_find_kw_outside_quotes(s: str, kw_upper: str, start: i64) -> i64 {
     return -1
 }
 
-fn sql_ok_table(db: StrataDb, command: str, cols_json: str, rows_json: str, row_count: i64) -> SqlExecResult {
+fn sql_ok_table(db: NcpDb, command: str, cols_json: str, rows_json: str, row_count: i64) -> SqlExecResult {
     let mut b: str = "{\"ok\":true,\"command\":"
     b = str_concat(b, json_quote(command))
     b = str_concat(b, ",\"columns\":")
@@ -310,7 +310,7 @@ fn sql_ok_table(db: StrataDb, command: str, cols_json: str, rows_json: str, row_
     return SqlExecResult { db: db, status: 200, body_json: b }
 }
 
-fn sql_ok_tag(db: StrataDb, command: str, row_count: i64, payload_json: str) -> SqlExecResult {
+fn sql_ok_tag(db: NcpDb, command: str, row_count: i64, payload_json: str) -> SqlExecResult {
     let mut b: str = "{\"ok\":true,\"command\":"
     b = str_concat(b, json_quote(command))
     b = str_concat(b, ",\"columns\":[],\"rows\":[],\"row_count\":")
@@ -321,7 +321,7 @@ fn sql_ok_tag(db: StrataDb, command: str, row_count: i64, payload_json: str) -> 
     return SqlExecResult { db: db, status: 200, body_json: b }
 }
 
-fn sql_err(db: StrataDb, status: i64, code: str, msg: str) -> SqlExecResult {
+fn sql_err(db: NcpDb, status: i64, code: str, msg: str) -> SqlExecResult {
     let mut b: str = "{\"ok\":false,\"code\":"
     b = str_concat(b, json_quote(code))
     b = str_concat(b, ",\"error\":")
@@ -331,7 +331,7 @@ fn sql_err(db: StrataDb, status: i64, code: str, msg: str) -> SqlExecResult {
 }
 
 fn sql_list_nl_rows(tenant: str, nl: str, extra_col_val: str) -> SqlExecResult {
-    let scope_base: str = strata_scoped_key(tenant, "")
+    let scope_base: str = ncp_db_scoped_key(tenant, "")
     let blen: i64 = str_len(scope_base)
     let mut rows: str = "["
     let mut count: i64 = 0
@@ -357,7 +357,7 @@ fn sql_list_nl_rows(tenant: str, nl: str, extra_col_val: str) -> SqlExecResult {
         if eol < 0 { pos = n } else { pos = eol + 1 }
     }
     rows = str_concat(rows, "]")
-    return SqlExecResult { db: strata_empty_db(""), status: count, body_json: rows }
+    return SqlExecResult { db: ncp_db_empty_db(""), status: count, body_json: rows }
 }
 
 fn sql_parse_where_clause(where_raw_in: str) -> SqlWhere {
@@ -673,10 +673,10 @@ fn sql_table_oid(tbl: str) -> i64 {
     return h
 }
 
-fn sql_introspect_columns(db: StrataDb, tenant: str, as_pg_attr: bool) -> SqlExecResult
+fn sql_introspect_columns(db: NcpDb, tenant: str, as_pg_attr: bool) -> SqlExecResult
     uses [Clock]
 {
-    let scope_base: str = strata_scoped_key(tenant, "")
+    let scope_base: str = ncp_db_scoped_key(tenant, "")
     let blen: i64 = str_len(scope_base)
     let mut rows: str = "["
     let mut count: i64 = 0
@@ -686,7 +686,7 @@ fn sql_introspect_columns(db: StrataDb, tenant: str, as_pg_attr: bool) -> SqlExe
         let raw_t: str = str_trim(nl_at(db.tables_nl, ti))
         if str_starts_with(raw_t, scope_base) {
             let tbl: str = str_slice(raw_t, blen, str_len(raw_t))
-            let ids: vec[str] = strata_table_matching_ids(db, tenant, tbl, "", "=", "")
+            let ids: vec[str] = ncp_db_table_matching_ids(db, tenant, tbl, "", "=", "")
             let mut cols_nl: str = "id"
             let mut type_map: map[str, str] = map[str, str]()
             let mut tm0: map[str, str] = type_map
@@ -694,7 +694,7 @@ fn sql_introspect_columns(db: StrataDb, tenant: str, as_pg_attr: bool) -> SqlExe
             type_map = tm0
             let mut ri: i64 = 0
             while ri < ids.len() && ri < 50 {
-                let doc: str = strata_get(db, tenant, table_row_key(tbl, ids[ri])).unwrap_or("")
+                let doc: str = ncp_db_get(db, tenant, table_row_key(tbl, ids[ri])).unwrap_or("")
                 let pairs: SqlPairList = json_parse_top_pairs(doc)
                 let mut pi: i64 = 0
                 while pi < pairs.keys.len() {
@@ -752,7 +752,7 @@ fn sql_introspect_columns(db: StrataDb, tenant: str, as_pg_attr: bool) -> SqlExe
     return sql_ok_table(db, "SELECT", "[\"table_schema\",\"table_name\",\"column_name\",\"ordinal_position\",\"data_type\",\"is_nullable\",\"column_default\"]", rows, count)
 }
 
-fn sql_translate_create_table(db: StrataDb, tenant: str, q: str, up: str) -> SqlExecResult
+fn sql_translate_create_table(db: NcpDb, tenant: str, q: str, up: str) -> SqlExecResult
     uses [FS.Read, FS.Write, Clock]
 {
     let mut rest: str = str_trim(str_slice(q, 13, str_len(q)))
@@ -775,17 +775,17 @@ fn sql_translate_create_table(db: StrataDb, tenant: str, q: str, up: str) -> Sql
     } else {
         tbl = sql_strip_schema(rest)
     }
-    if if_not_exists && strata_table_exists(db, tenant, tbl) {
+    if if_not_exists && ncp_db_table_exists(db, tenant, tbl) {
         return sql_ok_tag(db, "CREATE TABLE", 0, "{\"ok\":true,\"existed\":true}")
     }
-    let cr: res[StrataDb, str] = strata_create_table(db, tenant, tbl)
+    let cr: res[NcpDb, str] = ncp_db_create_table(db, tenant, tbl)
     match cr {
         Ok(next_db) => return sql_ok_tag(next_db, "CREATE TABLE", 0, str_concat(str_concat("{\"ok\":true,\"table\":", json_quote(tbl)), "}")),
         Err(e) => return sql_err(db, 400, "42601", e),
     }
 }
 
-fn sql_translate_drop_table(db: StrataDb, tenant: str, q: str, up: str) -> SqlExecResult
+fn sql_translate_drop_table(db: NcpDb, tenant: str, q: str, up: str) -> SqlExecResult
     uses [FS.Read, FS.Write, Clock]
 {
     let mut rest: str = str_trim(str_slice(q, 11, str_len(q)))
@@ -796,10 +796,10 @@ fn sql_translate_drop_table(db: StrataDb, tenant: str, q: str, up: str) -> SqlEx
         rest = str_trim(str_slice(rest, 10, str_len(rest)))
     }
     let tbl: str = sql_strip_schema(rest)
-    if if_exists && !strata_table_exists(db, tenant, tbl) {
+    if if_exists && !ncp_db_table_exists(db, tenant, tbl) {
         return sql_ok_tag(db, "DROP TABLE", 0, "{\"ok\":true,\"dropped\":false}")
     }
-    let dr: res[StrataDb, str] = strata_drop_table(db, tenant, tbl)
+    let dr: res[NcpDb, str] = ncp_db_drop_table(db, tenant, tbl)
     match dr {
         Ok(next_db) => return sql_ok_tag(next_db, "DROP TABLE", 0, str_concat(str_concat("{\"ok\":true,\"dropped\":", json_quote(tbl)), "}")),
         Err(e) => return sql_err(db, 404, "42P01", e),
@@ -1225,11 +1225,11 @@ fn sql_split_value_tuples(s: str) -> vec[str] {
     return tuples
 }
 
-fn sql_translate_insert(db: StrataDb, tenant: str, q: str, up: str) -> SqlExecResult
+fn sql_translate_insert(db: NcpDb, tenant: str, q: str, up: str) -> SqlExecResult
     uses [FS.Read, FS.Write, Clock]
 {
     if str_contains(up, " ID ") && str_contains(up, " VALUE ") {
-        let out: NqlExecResult = strata_exec_nql(db, tenant, q)
+        let out: NqlExecResult = ncp_db_exec_nql(db, tenant, q)
         if !out.res.ok {
             return sql_err(out.db, out.res.status, "42601", out.res.err)
         }
@@ -1292,9 +1292,9 @@ fn sql_translate_insert(db: StrataDb, tenant: str, q: str, up: str) -> SqlExecRe
     if cols.len() == 0 {
         return sql_err(db, 400, "42601", "empty column list in INSERT")
     }
-    let mut db_cur: StrataDb = db
-    if !strata_table_exists(db_cur, tenant, tbl) {
-        let mk: res[StrataDb, str] = strata_create_table(db_cur, tenant, tbl)
+    let mut db_cur: NcpDb = db
+    if !ncp_db_table_exists(db_cur, tenant, tbl) {
+        let mk: res[NcpDb, str] = ncp_db_create_table(db_cur, tenant, tbl)
         match mk {
             Ok(nd) => { db_cur = nd }
             Err(e) => { return sql_err(db_cur, 400, "42601", e) }
@@ -1332,12 +1332,12 @@ fn sql_translate_insert(db: StrataDb, tenant: str, q: str, up: str) -> SqlExecRe
         let mut existing_id: str = ""
         if has_conflict {
             if str_eq(ascii_upper(conflict_col), "ID") {
-                if strata_get(db_cur, tenant, table_row_key(tbl, doc_id)).is_some() {
+                if ncp_db_get(db_cur, tenant, table_row_key(tbl, doc_id)).is_some() {
                     existing_id = doc_id
                 }
             } else {
                 let cval: str = json_raw_to_plain(sql_get_doc_field_raw(j, doc_id, conflict_col))
-                let hits: vec[str] = strata_table_matching_ids(db_cur, tenant, tbl, conflict_col, "=", cval)
+                let hits: vec[str] = ncp_db_table_matching_ids(db_cur, tenant, tbl, conflict_col, "=", cval)
                 if hits.len() > 0 {
                     existing_id = hits[0]
                 }
@@ -1346,7 +1346,7 @@ fn sql_translate_insert(db: StrataDb, tenant: str, q: str, up: str) -> SqlExecRe
 
         if str_len(existing_id) > 0 {
             if do_update {
-                let old_doc: str = strata_get(db_cur, tenant, table_row_key(tbl, existing_id)).unwrap_or("{}")
+                let old_doc: str = ncp_db_get(db_cur, tenant, table_row_key(tbl, existing_id)).unwrap_or("{}")
                 let mut pkeys: vec[str] = vec[str]()
                 let mut pvals: vec[str] = vec[str]()
                 let mut ui: i64 = 0
@@ -1363,7 +1363,7 @@ fn sql_translate_insert(db: StrataDb, tenant: str, q: str, up: str) -> SqlExecRe
                     ui = ui + 1
                 }
                 let merged: str = json_obj_merge(old_doc, pkeys, pvals)
-                let ur: res[StrataDb, str] = strata_update_doc(db_cur, tenant, tbl, existing_id, merged)
+                let ur: res[NcpDb, str] = ncp_db_update_doc(db_cur, tenant, tbl, existing_id, merged)
                 match ur {
                     Ok(nd) => {
                         db_cur = nd
@@ -1373,7 +1373,7 @@ fn sql_translate_insert(db: StrataDb, tenant: str, q: str, up: str) -> SqlExecRe
                 }
             }
         } else {
-            let ins: res[StrataDb, str] = strata_table_insert(db_cur, tenant, tbl, doc_id, j)
+            let ins: res[NcpDb, str] = ncp_db_table_insert(db_cur, tenant, tbl, doc_id, j)
             match ins {
                 Ok(nd) => {
                     db_cur = nd
@@ -1387,10 +1387,10 @@ fn sql_translate_insert(db: StrataDb, tenant: str, q: str, up: str) -> SqlExecRe
     return sql_ok_tag(db_cur, "INSERT", affected, str_concat(str_concat("{\"ok\":true,\"id\":", json_quote(last_id)), str_concat(",\"inserted\":", str_concat(i64_to_str(affected), "}"))))
 }
 
-fn sql_translate_update(db_in: StrataDb, tenant: str, q: str, up: str) -> SqlExecResult
+fn sql_translate_update(db_in: NcpDb, tenant: str, q: str, up: str) -> SqlExecResult
     uses [FS.Read, FS.Write, Clock]
 {
-    let mut db: StrataDb = db_in
+    let mut db: NcpDb = db_in
     let rest: str = str_trim(str_slice(q, 7, str_len(q)))
     let set_pos: i64 = sql_find_kw_outside_quotes(rest, " SET ", 0)
     if set_pos < 0 {
@@ -1398,7 +1398,7 @@ fn sql_translate_update(db_in: StrataDb, tenant: str, q: str, up: str) -> SqlExe
     }
     let _u: str = up
     let tbl: str = sql_strip_schema(str_trim(str_slice(rest, 0, set_pos)))
-    if !strata_table_exists(db, tenant, tbl) {
+    if !ncp_db_table_exists(db, tenant, tbl) {
         return sql_err(db, 404, "42P01", str_concat("table does not exist: ", tbl))
     }
     let after_set: str = str_trim(str_slice(rest, set_pos + 5, str_len(rest)))
@@ -1434,13 +1434,13 @@ fn sql_translate_update(db_in: StrataDb, tenant: str, q: str, up: str) -> SqlExe
         if !w.ok {
             return sql_err(db, 400, "42601", w.err)
         }
-        ids = strata_table_matching_ids(db, tenant, tbl, w.field, w.op, w.val)
+        ids = ncp_db_table_matching_ids(db, tenant, tbl, w.field, w.op, w.val)
     } else {
-        let all_ids: vec[str] = strata_table_matching_ids(db, tenant, tbl, "", "=", "")
+        let all_ids: vec[str] = ncp_db_table_matching_ids(db, tenant, tbl, "", "=", "")
         let mut wi: i64 = 0
         while wi < all_ids.len() {
             let rid: str = all_ids[wi]
-            let rdoc: str = strata_get(db, tenant, table_row_key(tbl, rid)).unwrap_or("{}")
+            let rdoc: str = ncp_db_get(db, tenant, table_row_key(tbl, rid)).unwrap_or("{}")
             if sql_eval_where_doc(tbl, rid, rdoc, where_raw) {
                 ids.push(rid)
             }
@@ -1451,9 +1451,9 @@ fn sql_translate_update(db_in: StrataDb, tenant: str, q: str, up: str) -> SqlExe
     let mut i: i64 = 0
     while i < ids.len() {
         let id: str = ids[i]
-        let doc: str = strata_get(db, tenant, table_row_key(tbl, id)).unwrap_or("{}")
+        let doc: str = ncp_db_get(db, tenant, table_row_key(tbl, id)).unwrap_or("{}")
         let merged: str = json_obj_merge(doc, patch_keys, patch_vals)
-        let ur: res[StrataDb, str] = strata_update_doc(db, tenant, tbl, id, merged)
+        let ur: res[NcpDb, str] = ncp_db_update_doc(db, tenant, tbl, id, merged)
         match ur {
             Ok(nd) => {
                 db = nd
@@ -1466,12 +1466,12 @@ fn sql_translate_update(db_in: StrataDb, tenant: str, q: str, up: str) -> SqlExe
     return sql_ok_tag(db, "UPDATE", updated, str_concat(str_concat("{\"ok\":true,\"updated\":", i64_to_str(updated)), "}"))
 }
 
-fn sql_translate_delete(db_in: StrataDb, tenant: str, q: str, up: str) -> SqlExecResult
+fn sql_translate_delete(db_in: NcpDb, tenant: str, q: str, up: str) -> SqlExecResult
     uses [FS.Read, FS.Write, Clock]
 {
-    let mut db: StrataDb = db_in
+    let mut db: NcpDb = db_in
     if str_contains(up, " ID ") && !str_contains(up, " WHERE ") {
-        let out: NqlExecResult = strata_exec_nql(db, tenant, q)
+        let out: NqlExecResult = ncp_db_exec_nql(db, tenant, q)
         if !out.res.ok {
             return sql_err(out.db, out.res.status, "42P01", out.res.err)
         }
@@ -1483,7 +1483,7 @@ fn sql_translate_delete(db_in: StrataDb, tenant: str, q: str, up: str) -> SqlExe
         return sql_err(db, 400, "42601", "expected DELETE FROM <table> WHERE <field> <op> <val>")
     }
     let tbl: str = sql_strip_schema(str_trim(str_slice(rest, 0, w_pos)))
-    if !strata_table_exists(db, tenant, tbl) {
+    if !ncp_db_table_exists(db, tenant, tbl) {
         return sql_err(db, 404, "42P01", str_concat("table does not exist: ", tbl))
     }
     let where_raw: str = str_trim(str_slice(rest, w_pos + 7, str_len(rest)))
@@ -1493,13 +1493,13 @@ fn sql_translate_delete(db_in: StrataDb, tenant: str, q: str, up: str) -> SqlExe
         if !w.ok {
             return sql_err(db, 400, "42601", w.err)
         }
-        ids = strata_table_matching_ids(db, tenant, tbl, w.field, w.op, w.val)
+        ids = ncp_db_table_matching_ids(db, tenant, tbl, w.field, w.op, w.val)
     } else {
-        let all_ids: vec[str] = strata_table_matching_ids(db, tenant, tbl, "", "=", "")
+        let all_ids: vec[str] = ncp_db_table_matching_ids(db, tenant, tbl, "", "=", "")
         let mut wi: i64 = 0
         while wi < all_ids.len() {
             let rid: str = all_ids[wi]
-            let rdoc: str = strata_get(db, tenant, table_row_key(tbl, rid)).unwrap_or("{}")
+            let rdoc: str = ncp_db_get(db, tenant, table_row_key(tbl, rid)).unwrap_or("{}")
             if sql_eval_where_doc(tbl, rid, rdoc, where_raw) {
                 ids.push(rid)
             }
@@ -1509,7 +1509,7 @@ fn sql_translate_delete(db_in: StrataDb, tenant: str, q: str, up: str) -> SqlExe
     let mut deleted: i64 = 0
     let mut i: i64 = 0
     while i < ids.len() {
-        let dr: res[StrataDb, str] = strata_table_delete(db, tenant, tbl, ids[i])
+        let dr: res[NcpDb, str] = ncp_db_table_delete(db, tenant, tbl, ids[i])
         match dr {
             Ok(nd) => {
                 db = nd
@@ -1522,7 +1522,7 @@ fn sql_translate_delete(db_in: StrataDb, tenant: str, q: str, up: str) -> SqlExe
     return sql_ok_tag(db, "DELETE", deleted, str_concat(str_concat("{\"ok\":true,\"deleted\":", i64_to_str(deleted)), "}"))
 }
 
-fn sql_translate_create_index(db: StrataDb, tenant: str, q: str) -> SqlExecResult
+fn sql_translate_create_index(db: NcpDb, tenant: str, q: str) -> SqlExecResult
     uses [FS.Read, FS.Write, Clock]
 {
     let up: str = ascii_upper(q)
@@ -1541,20 +1541,20 @@ fn sql_translate_create_index(db: StrataDb, tenant: str, q: str) -> SqlExecResul
             i = i + 1
         }
         let tbl: str = sql_strip_schema(str_trim(str_slice(before_lp, last_sp, str_len(before_lp))))
-        let ir: res[StrataDb, str] = strata_create_index(db, tenant, tbl, field)
+        let ir: res[NcpDb, str] = ncp_db_create_index(db, tenant, tbl, field)
         match ir {
             Ok(next_db) => return sql_ok_tag(next_db, "CREATE INDEX", 0, "{\"ok\":true}"),
             Err(e) => return sql_err(db, 400, "42601", e),
         }
     }
-    let out: NqlExecResult = strata_exec_nql(db, tenant, q)
+    let out: NqlExecResult = ncp_db_exec_nql(db, tenant, q)
     if !out.res.ok {
         return sql_err(out.db, out.res.status, "42601", out.res.err)
     }
     return sql_ok_tag(out.db, "CREATE INDEX", 0, out.res.body_json)
 }
 
-fn sql_translate_drop_index(db: StrataDb, tenant: str, q: str, up: str) -> SqlExecResult
+fn sql_translate_drop_index(db: NcpDb, tenant: str, q: str, up: str) -> SqlExecResult
     uses [FS.Read, FS.Write, Clock]
 {
     let _u: str = up
@@ -1564,12 +1564,12 @@ fn sql_translate_drop_index(db: StrataDb, tenant: str, q: str, up: str) -> SqlEx
         if_exists = true
         rest = str_trim(str_slice(rest, 10, str_len(rest)))
     }
-    // Native StrataQL: DROP INDEX <table> <field>
+    // Native NcpDbQL: DROP INDEX <table> <field>
     if find_char(rest, " ", 0) >= 0 {
         let sp: i64 = find_char(rest, " ", 0)
         let tbl: str = str_trim(str_slice(rest, 0, sp))
         let fld: str = str_trim(str_slice(rest, sp + 1, str_len(rest)))
-        let dr: res[StrataDb, str] = strata_drop_index(db, tenant, tbl, fld)
+        let dr: res[NcpDb, str] = ncp_db_drop_index(db, tenant, tbl, fld)
         match dr {
             Ok(nd) => return sql_ok_tag(nd, "DROP INDEX", 0, "{\"ok\":true}"),
             Err(e) => {
@@ -1580,7 +1580,7 @@ fn sql_translate_drop_index(db: StrataDb, tenant: str, q: str, up: str) -> SqlEx
     }
     let name: str = sql_unquote(rest)
     // Match against tenant-scoped indexes (table.field, table_field, idx_table_field)
-    let scope_base: str = strata_scoped_key(tenant, "")
+    let scope_base: str = ncp_db_scoped_key(tenant, "")
     let blen: i64 = str_len(scope_base)
     let total: i64 = nl_count(db.indexes_nl)
     let mut i: i64 = 0
@@ -1595,7 +1595,7 @@ fn sql_translate_drop_index(db: StrataDb, tenant: str, q: str, up: str) -> SqlEx
                 let under: str = str_concat(str_concat(t, "_"), f)
                 let idx_name: str = str_concat("idx_", under)
                 if str_eq(name, local_spec) || str_eq(name, under) || str_eq(name, idx_name) {
-                    let dr: res[StrataDb, str] = strata_drop_index(db, tenant, t, f)
+                    let dr: res[NcpDb, str] = ncp_db_drop_index(db, tenant, t, f)
                     match dr {
                         Ok(nd) => return sql_ok_tag(nd, "DROP INDEX", 0, str_concat(str_concat("{\"ok\":true,\"dropped\":", json_quote(local_spec)), "}")),
                         Err(e) => return sql_err(db, 400, "42704", e),
@@ -1845,7 +1845,7 @@ fn sql_sort_matrix(rows_mat_in: vec[vec[str]], col_idx: i64, desc: bool) -> vec[
     return rows_mat
 }
 
-fn sql_emit_matrix(db: StrataDb, col_names: vec[str], rows_mat: vec[vec[str]], offset_val: i64, limit_val: i64) -> SqlExecResult {
+fn sql_emit_matrix(db: NcpDb, col_names: vec[str], rows_mat: vec[vec[str]], offset_val: i64, limit_val: i64) -> SqlExecResult {
     let mut start_i: i64 = offset_val
     if start_i < 0 { start_i = 0 }
     let mut end_i: i64 = rows_mat.len()
@@ -1882,7 +1882,7 @@ fn sql_emit_matrix(db: StrataDb, col_names: vec[str], rows_mat: vec[vec[str]], o
     return sql_ok_table(db, "SELECT", cols_json, rows_json, emitted)
 }
 
-fn sql_translate_select_from(db: StrataDb, tenant: str, q: str, up: str) -> SqlExecResult
+fn sql_translate_select_from(db: NcpDb, tenant: str, q: str, up: str) -> SqlExecResult
     uses [FS.Read, FS.Write, Clock]
 {
     // Match PG_ATTRIBUTE / INFORMATION_SCHEMA.COLUMNS BEFORE PG_CLASS!
@@ -1907,7 +1907,7 @@ fn sql_translate_select_from(db: StrataDb, tenant: str, q: str, up: str) -> SqlE
         return sql_ok_table(db, "SELECT", "[\"nspname\"]", "[[\"public\"]]", 1)
     }
     if str_contains(up, "PG_DATABASE") {
-        return sql_ok_table(db, "SELECT", "[\"datname\"]", "[[\"strata\"]]", 1)
+        return sql_ok_table(db, "SELECT", "[\"datname\"]", "[[\"ncp-db\"]]", 1)
     }
 
     let from_pos: i64 = sql_find_kw_outside_quotes(q, " FROM ", 0)
@@ -1974,10 +1974,10 @@ fn sql_translate_select_from(db: StrataDb, tenant: str, q: str, up: str) -> SqlE
     if str_len(jspec.err) > 0 {
         return sql_err(db, 400, "42601", jspec.err)
     }
-    if !strata_table_exists(db, tenant, jspec.left_tbl) {
+    if !ncp_db_table_exists(db, tenant, jspec.left_tbl) {
         return sql_err(db, 404, "42P01", str_concat("table does not exist: ", jspec.left_tbl))
     }
-    if jspec.has_join && !strata_table_exists(db, tenant, jspec.right_tbl) {
+    if jspec.has_join && !ncp_db_table_exists(db, tenant, jspec.right_tbl) {
         return sql_err(db, 404, "42P01", str_concat("table does not exist: ", jspec.right_tbl))
     }
     let simple_where: bool = sql_is_simple_where(where_raw)
@@ -1997,22 +1997,22 @@ fn sql_translate_select_from(db: StrataDb, tenant: str, q: str, up: str) -> SqlE
 
     if !jspec.has_join {
         if simple_where {
-            let ids: vec[str] = strata_table_matching_ids(db, tenant, jspec.left_tbl, w.field, w.op, w.val)
+            let ids: vec[str] = ncp_db_table_matching_ids(db, tenant, jspec.left_tbl, w.field, w.op, w.val)
             let mut ri: i64 = 0
             while ri < ids.len() {
                 let rid: str = ids[ri]
                 left_ids.push(rid)
-                left_docs.push(strata_get(db, tenant, table_row_key(jspec.left_tbl, rid)).unwrap_or("{}"))
+                left_docs.push(ncp_db_get(db, tenant, table_row_key(jspec.left_tbl, rid)).unwrap_or("{}"))
                 right_ids.push("")
                 right_docs.push("")
                 ri = ri + 1
             }
         } else {
-            let ids: vec[str] = strata_table_matching_ids(db, tenant, jspec.left_tbl, "", "=", "")
+            let ids: vec[str] = ncp_db_table_matching_ids(db, tenant, jspec.left_tbl, "", "=", "")
             let mut ri: i64 = 0
             while ri < ids.len() {
                 let rid: str = ids[ri]
-                let rdoc: str = strata_get(db, tenant, table_row_key(jspec.left_tbl, rid)).unwrap_or("{}")
+                let rdoc: str = ncp_db_get(db, tenant, table_row_key(jspec.left_tbl, rid)).unwrap_or("{}")
                 if sql_eval_where_doc(jspec.left_tbl, rid, rdoc, where_raw) {
                     left_ids.push(rid)
                     left_docs.push(rdoc)
@@ -2023,18 +2023,18 @@ fn sql_translate_select_from(db: StrataDb, tenant: str, q: str, up: str) -> SqlE
             }
         }
     } else {
-        let l_all: vec[str] = strata_table_matching_ids(db, tenant, jspec.left_tbl, "", "=", "")
-        let r_all: vec[str] = strata_table_matching_ids(db, tenant, jspec.right_tbl, "", "=", "")
+        let l_all: vec[str] = ncp_db_table_matching_ids(db, tenant, jspec.left_tbl, "", "=", "")
+        let r_all: vec[str] = ncp_db_table_matching_ids(db, tenant, jspec.right_tbl, "", "=", "")
         let mut r_docs_cache: vec[str] = vec[str]()
         let mut rci: i64 = 0
         while rci < r_all.len() {
-            r_docs_cache.push(strata_get(db, tenant, table_row_key(jspec.right_tbl, r_all[rci])).unwrap_or("{}"))
+            r_docs_cache.push(ncp_db_get(db, tenant, table_row_key(jspec.right_tbl, r_all[rci])).unwrap_or("{}"))
             rci = rci + 1
         }
         let mut li: i64 = 0
         while li < l_all.len() {
             let lid: str = l_all[li]
-            let ldoc: str = strata_get(db, tenant, table_row_key(jspec.left_tbl, lid)).unwrap_or("{}")
+            let ldoc: str = ncp_db_get(db, tenant, table_row_key(jspec.left_tbl, lid)).unwrap_or("{}")
             let tmp_rs_l: SqlRowSet = SqlRowSet {
                 left_tbl: jspec.left_tbl, left_alias: jspec.left_alias,
                 right_tbl: jspec.right_tbl, right_alias: jspec.right_alias,
@@ -2434,7 +2434,7 @@ fn sql_translate_select_from(db: StrataDb, tenant: str, q: str, up: str) -> SqlE
     return sql_emit_matrix(db, col_names, mat, offset_val, limit_val)
 }
 
-pub fn strata_exec_sql(db: StrataDb, tenant: str, sql_raw: str) -> SqlExecResult
+pub fn ncp_db_exec_sql(db: NcpDb, tenant: str, sql_raw: str) -> SqlExecResult
     uses [FS.Read, FS.Write, Clock]
 {
     let q: str = sql_strip_semi(sql_raw)
@@ -2465,7 +2465,7 @@ pub fn strata_exec_sql(db: StrataDb, tenant: str, sql_raw: str) -> SqlExecResult
         return sql_ok_table(db, "SELECT", "[\"index_name\"]", listed.body_json, listed.status)
     }
     if str_starts_with(up, "SHOW ") {
-        return sql_ok_table(db, "SHOW", "[\"setting\"]", "[[\"strata\"]]", 1)
+        return sql_ok_table(db, "SHOW", "[\"setting\"]", "[[\"ncp-db\"]]", 1)
     }
 
     // Handshake introspection
@@ -2473,16 +2473,16 @@ pub fn strata_exec_sql(db: StrataDb, tenant: str, sql_raw: str) -> SqlExecResult
         return sql_ok_table(db, "SELECT", "[\"?column?\"]", "[[\"1\"]]", 1)
     }
     if str_starts_with(up, "SELECT VERSION()") {
-        return sql_ok_table(db, "SELECT", "[\"version\"]", "[[\"Strata 0.9.0 (pure NC, PostgreSQL 16.0 wire-compatible)\"]]", 1)
+        return sql_ok_table(db, "SELECT", "[\"version\"]", "[[\"ncp-db 0.9.0 (pure NC, PostgreSQL 16.0 wire-compatible)\"]]", 1)
     }
     if str_starts_with(up, "SELECT CURRENT_DATABASE()") {
-        return sql_ok_table(db, "SELECT", "[\"current_database\"]", "[[\"strata\"]]", 1)
+        return sql_ok_table(db, "SELECT", "[\"current_database\"]", "[[\"ncp-db\"]]", 1)
     }
     if str_starts_with(up, "SELECT CURRENT_SCHEMA()") {
         return sql_ok_table(db, "SELECT", "[\"current_schema\"]", "[[\"public\"]]", 1)
     }
     if str_starts_with(up, "SELECT CURRENT_USER") || str_starts_with(up, "SELECT SESSION_USER") {
-        return sql_ok_table(db, "SELECT", "[\"current_user\"]", "[[\"strata\"]]", 1)
+        return sql_ok_table(db, "SELECT", "[\"current_user\"]", "[[\"ncp-db\"]]", 1)
     }
 
     // SQL DDL / DML
@@ -2511,12 +2511,12 @@ pub fn strata_exec_sql(db: StrataDb, tenant: str, sql_raw: str) -> SqlExecResult
         return sql_translate_select_from(db, tenant, q, up)
     }
 
-    // Transparent StrataQL pass-through
-    let out: NqlExecResult = strata_exec_nql(db, tenant, q)
+    // Transparent NcpDbQL pass-through
+    let out: NqlExecResult = ncp_db_exec_nql(db, tenant, q)
     if !out.res.ok {
         return sql_err(out.db, out.res.status, "42601", out.res.err)
     }
-    return sql_ok_table(out.db, "STRATAQL", "[\"result_json\"]", str_concat(str_concat("[[", json_quote(out.res.body_json)), "]]"), 1)
+    return sql_ok_table(out.db, "NCPDBQL", "[\"result_json\"]", str_concat(str_concat("[[", json_quote(out.res.body_json)), "]]"), 1)
 }
 
 pub fn sql_session_exec(sess_in: SqlTxSession, tenant: str, sql_raw: str) -> SqlSessionExecResult
@@ -2532,7 +2532,7 @@ pub fn sql_session_exec(sess_in: SqlTxSession, tenant: str, sql_raw: str) -> Sql
             return SqlSessionExecResult { session: sess, status: r.status, body_json: r.body_json }
         }
         let mut staging_path: str = ""
-        let mut tx_db: StrataDb = sess.db
+        let mut tx_db: NcpDb = sess.db
         if str_len(sess.db.dir) > 0 && str_len(sess.db.wal_path) > 0 {
             staging_path = str_concat(str_concat(sess.db.dir, "/tx_"), str_concat(i64_to_str(sess.db.next_tx_id), ".staging.wal"))
             let _clr: res[i64, str] = fs_write_atomic(staging_path, "")
@@ -2540,7 +2540,7 @@ pub fn sql_session_exec(sess_in: SqlTxSession, tenant: str, sql_raw: str) -> Sql
             tx_db.wal_valid_len = 0
             tx_db.torn_tail = false
         }
-        let mut base_db: StrataDb = sess.db
+        let mut base_db: NcpDb = sess.db
         base_db.next_tx_id = base_db.next_tx_id + 1
         sess = SqlTxSession {
             db: tx_db,
@@ -2568,7 +2568,7 @@ pub fn sql_session_exec(sess_in: SqlTxSession, tenant: str, sql_raw: str) -> Sql
             let r: SqlExecResult = sql_ok_tag(sess.db, "ROLLBACK", 0, "ok")
             return SqlSessionExecResult { session: sess, status: r.status, body_json: r.body_json }
         }
-        let mut committed_db: StrataDb = sess.db
+        let mut committed_db: NcpDb = sess.db
         if sess.in_tx {
             let mut appended_len: i64 = 0
             if str_len(sess.base_wal) > 0 && fs_exists(sess.base_wal) {
@@ -2616,7 +2616,7 @@ pub fn sql_session_exec(sess_in: SqlTxSession, tenant: str, sql_raw: str) -> Sql
         return SqlSessionExecResult { session: sess, status: r.status, body_json: r.body_json }
     }
 
-    let r: SqlExecResult = strata_exec_sql(sess.db, tenant, sql_raw)
+    let r: SqlExecResult = ncp_db_exec_sql(sess.db, tenant, sql_raw)
     let mut next_failed: bool = sess.tx_failed
     if sess.in_tx && (r.status != 200 || str_contains(r.body_json, "\"ok\":false")) {
         next_failed = true

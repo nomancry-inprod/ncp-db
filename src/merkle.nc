@@ -1,13 +1,13 @@
 mod merkle
 
-// Pure cryptographic Merkle log and deterministic string/list utilities for Strata.
+// Pure cryptographic Merkle log and deterministic string/list utilities for ncp-db.
 // Declares ZERO capabilities (uses []) — guaranteed free of FS, Net, or Clock I/O.
 
-pub fn strata_zero_hash() -> str {
+pub fn ncp_db_zero_hash() -> str {
     return "0000000000000000000000000000000000000000000000000000000000000000"
 }
 
-pub fn strata_blake2b_hex(data: str) -> str {
+pub fn ncp_db_blake2b_hex(data: str) -> str {
     return crypto_bytes_to_hex(crypto_blake2b(data))
 }
 
@@ -169,17 +169,17 @@ pub fn is_safe_ident(s: str) -> bool {
 
 // --- BLAKE2b-256 Merkle Tree (domain-separated leaf/node prefixes) ----------
 
-pub fn strata_merkle_leaf(payload: str) -> str {
-    return strata_blake2b_hex(str_concat("STR1L|", payload))
+pub fn ncp_db_merkle_leaf(payload: str) -> str {
+    return ncp_db_blake2b_hex(str_concat("STR1L|", payload))
 }
 
-pub fn strata_merkle_parent(left: str, right: str) -> str {
-    return strata_blake2b_hex(str_concat(str_concat("STR1N|", left), right))
+pub fn ncp_db_merkle_parent(left: str, right: str) -> str {
+    return ncp_db_blake2b_hex(str_concat(str_concat("STR1N|", left), right))
 }
 
-pub fn strata_merkle_root(leaves_nl: str) -> str {
+pub fn ncp_db_merkle_root(leaves_nl: str) -> str {
     if str_len(leaves_nl) == 0 {
-        return strata_zero_hash()
+        return ncp_db_zero_hash()
     }
     let mut level: str = leaves_nl
     let mut n: i64 = nl_count(level)
@@ -192,7 +192,7 @@ pub fn strata_merkle_root(leaves_nl: str) -> str {
             if i + 1 < n {
                 right = nl_at(level, i + 1)
             }
-            next = nl_append(next, strata_merkle_parent(left, right))
+            next = nl_append(next, ncp_db_merkle_parent(left, right))
             i = i + 2
         }
         level = next
@@ -201,7 +201,7 @@ pub fn strata_merkle_root(leaves_nl: str) -> str {
     return level
 }
 
-pub fn strata_merkle_proof(leaves_nl: str, index: i64) -> str {
+pub fn ncp_db_merkle_proof(leaves_nl: str, index: i64) -> str {
     let n0: i64 = nl_count(leaves_nl)
     if index < 0 || index >= n0 {
         return ""
@@ -230,7 +230,7 @@ pub fn strata_merkle_proof(leaves_nl: str, index: i64) -> str {
             if i + 1 < n {
                 right = nl_at(level, i + 1)
             }
-            next = nl_append(next, strata_merkle_parent(left, right))
+            next = nl_append(next, ncp_db_merkle_parent(left, right))
             i = i + 2
         }
         level = next
@@ -240,7 +240,7 @@ pub fn strata_merkle_proof(leaves_nl: str, index: i64) -> str {
     return proof
 }
 
-pub fn strata_merkle_verify(root_hex: str, leaf_hex: str, proof: str) -> bool {
+pub fn ncp_db_merkle_verify(root_hex: str, leaf_hex: str, proof: str) -> bool {
     if str_len(proof) == 0 {
         return false
     }
@@ -259,9 +259,9 @@ pub fn strata_merkle_verify(root_hex: str, leaf_hex: str, proof: str) -> bool {
     while step < steps {
         let sib: str = nl_at(proof, step + 1)
         if idx % 2 == 0 {
-            cur = strata_merkle_parent(cur, sib)
+            cur = ncp_db_merkle_parent(cur, sib)
         } else {
-            cur = strata_merkle_parent(sib, cur)
+            cur = ncp_db_merkle_parent(sib, cur)
         }
         idx = idx / 2
         step = step + 1

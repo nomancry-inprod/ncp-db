@@ -6,11 +6,11 @@ import engine
 import nql
 import sql
 
-// Strata Live HTTP/1.1 TCP Server (Phase 2).
+// ncp-db Live HTTP/1.1 TCP Server (Phase 2).
 // Zero external dependencies; supports optional constant-time Bearer Auth (`ct_eq`).
 
 pub struct HttpDispatchResult {
-    db: StrataDb,
+    db: NcpDb,
     response: str,
 }
 
@@ -86,23 +86,23 @@ pub fn extract_tenant_param(path: str) -> str {
     return t
 }
 
-pub fn strata_metrics_prometheus(db: StrataDb) -> str {
-    let st: DbStats = strata_stats(db)
-    let mut m: str = "# HELP strata_seq Current WAL sequence number\n# TYPE strata_seq gauge\nstrata_seq "
+pub fn ncp_db_metrics_prometheus(db: NcpDb) -> str {
+    let st: DbStats = ncp_db_stats(db)
+    let mut m: str = "# HELP ncp_db_seq Current WAL sequence number\n# TYPE ncp_db_seq gauge\nncp_db_seq "
     m = str_concat(m, i64_to_str(st.seq))
-    m = str_concat(m, "\n# HELP strata_live_keys Number of live keys in memory\n# TYPE strata_live_keys gauge\nstrata_live_keys ")
+    m = str_concat(m, "\n# HELP ncp_db_live_keys Number of live keys in memory\n# TYPE ncp_db_live_keys gauge\nncp_db_live_keys ")
     m = str_concat(m, i64_to_str(st.live_keys))
-    m = str_concat(m, "\n# HELP strata_wal_frames Number of active WAL frames since last compaction\n# TYPE strata_wal_frames gauge\nstrata_wal_frames ")
+    m = str_concat(m, "\n# HELP ncp_db_wal_frames Number of active WAL frames since last compaction\n# TYPE ncp_db_wal_frames gauge\nncp_db_wal_frames ")
     m = str_concat(m, i64_to_str(st.wal_frames))
-    m = str_concat(m, "\n# HELP strata_tables_total Number of tables\n# TYPE strata_tables_total gauge\nstrata_tables_total ")
+    m = str_concat(m, "\n# HELP ncp_db_tables_total Number of tables\n# TYPE ncp_db_tables_total gauge\nncp_db_tables_total ")
     m = str_concat(m, i64_to_str(st.tables_count))
-    m = str_concat(m, "\n# HELP strata_indexes_total Number of secondary indexes\n# TYPE strata_indexes_total gauge\nstrata_indexes_total ")
+    m = str_concat(m, "\n# HELP ncp_db_indexes_total Number of secondary indexes\n# TYPE ncp_db_indexes_total gauge\nncp_db_indexes_total ")
     m = str_concat(m, i64_to_str(st.indexes_count))
-    m = str_concat(m, "\n# HELP strata_index_hits_total Total secondary index lookup hits\n# TYPE strata_index_hits_total counter\nstrata_index_hits_total ")
+    m = str_concat(m, "\n# HELP ncp_db_index_hits_total Total secondary index lookup hits\n# TYPE ncp_db_index_hits_total counter\nncp_db_index_hits_total ")
     m = str_concat(m, i64_to_str(st.index_hits))
-    m = str_concat(m, "\n# HELP strata_vectors_total Number of stored dense vectors\n# TYPE strata_vectors_total gauge\nstrata_vectors_total ")
+    m = str_concat(m, "\n# HELP ncp_db_vectors_total Number of stored dense vectors\n# TYPE ncp_db_vectors_total gauge\nncp_db_vectors_total ")
     m = str_concat(m, i64_to_str(st.vectors_count))
-    m = str_concat(m, "\n# HELP strata_torn_tail_repaired Whether a torn WAL tail was repaired on open\n# TYPE strata_torn_tail_repaired gauge\nstrata_torn_tail_repaired ")
+    m = str_concat(m, "\n# HELP ncp_db_torn_tail_repaired Whether a torn WAL tail was repaired on open\n# TYPE ncp_db_torn_tail_repaired gauge\nncp_db_torn_tail_repaired ")
     if st.torn_tail_repaired {
         m = str_concat(m, "1\n")
     } else {
@@ -123,7 +123,7 @@ pub fn check_bearer_auth(raw_req: str, expected_token: str) -> bool {
     return ct_eq(provided, expected_token)
 }
 
-pub fn strata_http_dispatch_auth(db: StrataDb, raw_req: str, auth_token: str) -> HttpDispatchResult
+pub fn ncp_db_http_dispatch_auth(db: NcpDb, raw_req: str, auth_token: str) -> HttpDispatchResult
     uses [FS.Read, FS.Write, Clock]
 {
     let method: str = http_parse_method(raw_req)
@@ -144,7 +144,7 @@ pub fn strata_http_dispatch_auth(db: StrataDb, raw_req: str, auth_token: str) ->
         }
         return HttpDispatchResult {
             db: db,
-            response: http_json_resp(200, "{\"ok\":true,\"engine\":\"strata\",\"version\":\"0.9.0\"}"),
+            response: http_json_resp(200, "{\"ok\":true,\"engine\":\"ncp-db\",\"version\":\"0.9.0\"}"),
         }
     }
 
@@ -156,27 +156,27 @@ pub fn strata_http_dispatch_auth(db: StrataDb, raw_req: str, auth_token: str) ->
     }
 
     if str_eq(path, "/metrics") && str_eq(method, "GET") {
-        let prom: str = strata_metrics_prometheus(db)
+        let prom: str = ncp_db_metrics_prometheus(db)
         return HttpDispatchResult { db: db, response: http_text_resp(200, "text/plain; version=0.0.4; charset=utf-8", prom) }
     }
 
     if str_eq(path, "/stats") && str_eq(method, "GET") {
-        let out: NqlExecResult = strata_exec_nql(db, tenant, "STATS")
+        let out: NqlExecResult = ncp_db_exec_nql(db, tenant, "STATS")
         return HttpDispatchResult { db: out.db, response: http_json_resp(out.res.status, out.res.body_json) }
     }
 
     if str_eq(path, "/verify") && str_eq(method, "GET") {
-        let out: NqlExecResult = strata_exec_nql(db, tenant, "VERIFY")
+        let out: NqlExecResult = ncp_db_exec_nql(db, tenant, "VERIFY")
         return HttpDispatchResult { db: out.db, response: http_json_resp(out.res.status, out.res.body_json) }
     }
 
     if str_eq(path, "/gc") && str_eq(method, "POST") {
-        let out: NqlExecResult = strata_exec_nql(db, tenant, "GC TTL")
+        let out: NqlExecResult = ncp_db_exec_nql(db, tenant, "GC TTL")
         return HttpDispatchResult { db: out.db, response: http_json_resp(out.res.status, out.res.body_json) }
     }
 
     if str_eq(path, "/import") && str_eq(method, "POST") {
-        let imp: ImportResult = strata_import_json(db, tenant, body)
+        let imp: ImportResult = ncp_db_import_json(db, tenant, body)
         if !imp.ok {
             return HttpDispatchResult { db: imp.db, response: http_json_resp(400, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(imp.err)), "}")) }
         }
@@ -187,12 +187,12 @@ pub fn strata_http_dispatch_auth(db: StrataDb, raw_req: str, auth_token: str) ->
     if str_eq(path, "/replicate") && str_eq(method, "GET") {
         let since_raw: str = http_query_param(raw_path, "since", "0")
         let since_seq: i64 = parse_i64(since_raw)
-        let body_rep: str = strata_replicate_since_json(db, since_seq)
+        let body_rep: str = ncp_db_replicate_since_json(db, since_seq)
         return HttpDispatchResult { db: db, response: http_json_resp(200, body_rep) }
     }
 
     if str_eq(path, "/replicate") && str_eq(method, "POST") {
-        let ap: ApplyWalResult = strata_apply_wal_chunk(db, body)
+        let ap: ApplyWalResult = ncp_db_apply_wal_chunk(db, body)
         if !ap.ok {
             return HttpDispatchResult { db: ap.db, response: http_json_resp(409, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(ap.err)), "}")) }
         }
@@ -201,22 +201,22 @@ pub fn strata_http_dispatch_auth(db: StrataDb, raw_req: str, auth_token: str) ->
     }
 
     if str_eq(path, "/export") && str_eq(method, "GET") {
-        let out: NqlExecResult = strata_exec_nql(db, tenant, "EXPORT")
+        let out: NqlExecResult = ncp_db_exec_nql(db, tenant, "EXPORT")
         return HttpDispatchResult { db: out.db, response: http_json_resp(out.res.status, out.res.body_json) }
     }
 
     if str_eq(path, "/compact") && str_eq(method, "POST") {
-        let out: NqlExecResult = strata_exec_nql(db, tenant, "COMPACT")
+        let out: NqlExecResult = ncp_db_exec_nql(db, tenant, "COMPACT")
         return HttpDispatchResult { db: out.db, response: http_json_resp(out.res.status, out.res.body_json) }
     }
 
     if str_eq(path, "/query") && str_eq(method, "POST") {
-        let out: NqlExecResult = strata_exec_nql(db, tenant, body)
+        let out: NqlExecResult = ncp_db_exec_nql(db, tenant, body)
         return HttpDispatchResult { db: out.db, response: http_json_resp(out.res.status, out.res.body_json) }
     }
 
     if str_eq(path, "/sql") && str_eq(method, "POST") {
-        let out: SqlExecResult = strata_exec_sql(db, tenant, body)
+        let out: SqlExecResult = ncp_db_exec_sql(db, tenant, body)
         return HttpDispatchResult { db: out.db, response: http_json_resp(out.status, out.body_json) }
     }
 
@@ -226,15 +226,15 @@ pub fn strata_http_dispatch_auth(db: StrataDb, raw_req: str, auth_token: str) ->
             return HttpDispatchResult { db: db, response: http_json_resp(400, "{\"ok\":false,\"error\":\"missing key\"}") }
         }
         if str_eq(method, "GET") {
-            let out: NqlExecResult = strata_exec_nql(db, tenant, str_concat("GET ", key))
+            let out: NqlExecResult = ncp_db_exec_nql(db, tenant, str_concat("GET ", key))
             return HttpDispatchResult { db: out.db, response: http_json_resp(out.res.status, out.res.body_json) }
         }
         if str_eq(method, "PUT") {
-            let out: NqlExecResult = strata_exec_nql(db, tenant, str_concat(str_concat("PUT ", key), str_concat(" ", body)))
+            let out: NqlExecResult = ncp_db_exec_nql(db, tenant, str_concat(str_concat("PUT ", key), str_concat(" ", body)))
             return HttpDispatchResult { db: out.db, response: http_json_resp(out.res.status, out.res.body_json) }
         }
         if str_eq(method, "DELETE") {
-            let out: NqlExecResult = strata_exec_nql(db, tenant, str_concat("DEL ", key))
+            let out: NqlExecResult = ncp_db_exec_nql(db, tenant, str_concat("DEL ", key))
             return HttpDispatchResult { db: out.db, response: http_json_resp(out.res.status, out.res.body_json) }
         }
         return HttpDispatchResult { db: db, response: http_json_resp(405, "{\"ok\":false,\"error\":\"method not allowed\"}") }
@@ -304,16 +304,16 @@ fn http_read_full_request(cli_fd: i64) -> str
     return buf
 }
 
-pub fn strata_serve(db_in: StrataDb, host: str, port: i64, max_reqs: i64, timeout_ms: i64, auth_token: str) -> res[i64, str]
+pub fn ncp_db_serve(db_in: NcpDb, host: str, port: i64, max_reqs: i64, timeout_ms: i64, auth_token: str) -> res[i64, str]
     uses [IO, FS.Read, FS.Write, Clock, Net.Listen]
 {
-    let mut db: StrataDb = db_in
+    let mut db: NcpDb = db_in
     let listen_fd: i64 = tcp_listen_addr(host, port)
     if listen_fd < 0 {
         return Err("failed to bind TCP listener")
     }
     let bound_port: i64 = tcp_listen_port(listen_fd)
-    print(str_concat(str_concat("Strata HTTP/1.1 listening on http://", host), str_concat(":", i64_to_str(bound_port))))
+    print(str_concat(str_concat("ncp-db HTTP/1.1 listening on http://", host), str_concat(":", i64_to_str(bound_port))))
     let mut served: i64 = 0
     let mut running: bool = true
     while running {
@@ -322,7 +322,7 @@ pub fn strata_serve(db_in: StrataDb, host: str, port: i64, max_reqs: i64, timeou
             let _rc: i64 = http_set_sock_timeouts(cli_fd, timeout_ms, timeout_ms)
             let raw_req: str = http_read_full_request(cli_fd)
             if str_len(raw_req) > 0 {
-                let disp: HttpDispatchResult = strata_http_dispatch_auth(db, raw_req, auth_token)
+                let disp: HttpDispatchResult = ncp_db_http_dispatch_auth(db, raw_req, auth_token)
                 db = disp.db
                 let _wr: res[i64, str] = tcp_write_all_timeout(cli_fd, disp.response, timeout_ms)
                 served = served + 1

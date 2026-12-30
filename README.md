@@ -18,11 +18,11 @@
 
 ncp-db is designed from first principles around NC's compile-time safety guarantees rather than wrapping legacy C databases:
 
-- **Compile-Time Linear ACID Transactions (`linear struct TxLease`)**: Opening a transaction returns a linear value that the NC move-checker forces every code path to terminate in either `strata_tx_commit` or `strata_tx_rollback`. Leaking or double-using a transaction fails at compile time (`E219_USE_AFTER_MOVE`).
+- **Compile-Time Linear ACID Transactions (`linear struct TxLease`)**: Opening a transaction returns a linear value that the NC move-checker forces every code path to terminate in either `ncp_db_tx_commit` or `ncp_db_tx_rollback`. Leaking or double-using a transaction fails at compile time (`E219_USE_AFTER_MOVE`).
 - **Static Capability Isolation**: Pure query parsing, Merkle proof verification, encryption-at-rest primitives, WAL framing, and dense vector cosine search declare zero capabilities (`uses []`). Storage is strictly scoped to `[FS.Read, FS.Write, Clock]` with `Proc`, `FFI`, and outbound `Net.Http`/`Net.Https` denied in `nc.toml`.
 - **Multi-Model on One Bedrock**: Key-Value with millisecond TTL, JSON Document Tables with secondary indexes and `WHERE` filtering, Dense Vector Top-K cosine search for AI/RAG agents, and tenant namespace isolation (`tenant::<id>::<key>`).
 - **MVCC Time-Travel, Encryption-at-Rest & Cryptographic Integrity**: Every WAL frame chains `prev_hex -> leaf_hex = BLAKE2b-256(...)`, enabling point-in-time `AS OF <seq>` queries, full key lineage (`HISTORY`), Merkle inclusion proofs (`PROOF <seq>`), torn-tail crash recovery, atomic snapshot compaction (`fs_write_atomic`), and XChaCha20-Poly1305 + Keyed BLAKE2b-256 AEAD encryption-at-rest (`ENC1|`).
-- **Native Pure-NC SQL & PostgreSQL Wire Protocol v3**: Ships with a built-in SQL CRUD/DDL layer (`src/sql.nc`, `POST /sql`) and a native pure-NC PostgreSQL Wire Protocol v3 server (`src/pgwire.nc`, `strata pgwire`) supporting Simple and Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Close` with `$1`/`$2` parameters) for DBeaver, `psql`, and TablePlus, no external bridge required.
+- **Native Pure-NC SQL & PostgreSQL Wire Protocol v3**: Ships with a built-in SQL CRUD/DDL layer (`src/sql.nc`, `POST /sql`) and a native pure-NC PostgreSQL Wire Protocol v3 server (`src/pgwire.nc`, `ncp-db pgwire`) supporting Simple and Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Close` with `$1`/`$2` parameters) for DBeaver, `psql`, and TablePlus, no external bridge required.
 
 ## Quick Start
 
@@ -32,55 +32,55 @@ nc check --manifest nc.toml
 nc test src/main.nc
 
 # Build native release binary
-nc build --release src/main.nc -o strata
+nc build --release src/main.nc -o ncp-db
 
-# Run StrataQL from CLI
-./strata init --dir ./my_db
-./strata exec --dir ./my_db --q "PUT greeting Sawasdee_Nomancry"
-./strata exec --dir ./my_db --q "PUT greeting Sawasdee_Strata_v2"
-./strata exec --dir ./my_db --q "AS OF 1 GET greeting"
-./strata exec --dir ./my_db --q "CREATE TABLE agents"
-./strata exec --dir ./my_db --q 'INSERT INTO agents ID a1 VALUE {"name":"seabox","status":"online"}'
-./strata exec --dir ./my_db --q "SELECT FROM agents WHERE status = online"
-./strata exec --dir ./my_db --q 'VEC PUT v1 0.9,0.1,0.0 META {"doc":"strata"}'
-./strata exec --dir ./my_db --q "VEC SEARCH 1.0,0.0,0.0 TOP 1"
-./strata verify --dir ./my_db
-./strata compact --dir ./my_db
+# Run NcpDbQL from CLI
+./ncp-db init --dir ./my_db
+./ncp-db exec --dir ./my_db --q "PUT greeting Sawasdee_Nomancry"
+./ncp-db exec --dir ./my_db --q "PUT greeting Sawasdee_ncp_db_v2"
+./ncp-db exec --dir ./my_db --q "AS OF 1 GET greeting"
+./ncp-db exec --dir ./my_db --q "CREATE TABLE agents"
+./ncp-db exec --dir ./my_db --q 'INSERT INTO agents ID a1 VALUE {"name":"seabox","status":"online"}'
+./ncp-db exec --dir ./my_db --q "SELECT FROM agents WHERE status = online"
+./ncp-db exec --dir ./my_db --q 'VEC PUT v1 0.9,0.1,0.0 META {"doc":"ncp-db"}'
+./ncp-db exec --dir ./my_db --q "VEC SEARCH 1.0,0.0,0.0 TOP 1"
+./ncp-db verify --dir ./my_db
+./ncp-db compact --dir ./my_db
 
 # Start live HTTP/1.1 JSON server
-./strata serve --dir ./my_db --port 7432
+./ncp-db serve --dir ./my_db --port 7432
 
 # Start native pure-NC PostgreSQL Wire Protocol v3 server (DBeaver / psql / TablePlus)
-./strata pgwire --dir ./my_db --port 5433
+./ncp-db pgwire --dir ./my_db --port 5433
 ```
 
 ## CLI Commands
 
 | Command | Description |
 | :--- | :--- |
-| `strata init --dir <path>` | Initialize a Strata data directory |
-| `strata exec --dir <path> [--tenant <id>] --q "<StrataQL>"` | Execute a StrataQL query |
-| `strata stats --dir <path>` | Show live DB, table, index, vector & Merkle stats |
-| `strata verify --dir <path>` | Cryptographically verify WAL hash chain on disk |
-| `strata export --dir <path> [--tenant <id>]` | Export deterministic JSON backup |
-| `strata compact --dir <path>` | Compact WAL into an atomic snapshot (`snapshot.strata`) |
-| `strata gc --dir <path>` | Evict expired TTL keys with durable `DEL` tombstones |
-| `strata replicate --dir <path> [--since <seq>]` | Emit incremental WAL replication delta JSON |
-| `strata bench --dir <path> [--n 200] [--batch]` | Run durable WAL write + read benchmark |
-| `strata serve --dir <path> [--host 127.0.0.1] [--port 7432] [--max-reqs 0] [--auth-token <tok>]` | Start live HTTP/1.1 JSON & SQL API server |
-| `strata pgwire --dir <path> [--host 127.0.0.1] [--port 5433] [--max-conns 0] [--auth-token <tok>]` | Start native pure-NC PostgreSQL Wire Protocol v3 server |
+| `ncp-db init --dir <path>` | Initialize a ncp-db data directory |
+| `ncp-db exec --dir <path> [--tenant <id>] --q "<NcpDbQL>"` | Execute a NcpDbQL query |
+| `ncp-db stats --dir <path>` | Show live DB, table, index, vector & Merkle stats |
+| `ncp-db verify --dir <path>` | Cryptographically verify WAL hash chain on disk |
+| `ncp-db export --dir <path> [--tenant <id>]` | Export deterministic JSON backup |
+| `ncp-db compact --dir <path>` | Compact WAL into an atomic snapshot (`snapshot.ncpdb`) |
+| `ncp-db gc --dir <path>` | Evict expired TTL keys with durable `DEL` tombstones |
+| `ncp-db replicate --dir <path> [--since <seq>]` | Emit incremental WAL replication delta JSON |
+| `ncp-db bench --dir <path> [--n 200] [--batch]` | Run durable WAL write + read benchmark |
+| `ncp-db serve --dir <path> [--host 127.0.0.1] [--port 7432] [--max-reqs 0] [--auth-token <tok>]` | Start live HTTP/1.1 JSON & SQL API server |
+| `ncp-db pgwire --dir <path> [--host 127.0.0.1] [--port 5433] [--max-conns 0] [--auth-token <tok>]` | Start native pure-NC PostgreSQL Wire Protocol v3 server |
 
 ## Linear Transaction API (Embedded `.nc`)
 
 ```nc
-let tx0: TxLease = strata_tx_begin("org1")
-let tx1: TxLease = strata_tx_put(tx0, "balance", "100", 0)
-let tx2: TxLease = strata_tx_put(tx1, "status", "active", 0)
-db = strata_tx_commit(db, tx2).unwrap_or(db)
+let tx0: TxLease = ncp_db_tx_begin("org1")
+let tx1: TxLease = ncp_db_tx_put(tx0, "balance", "100", 0)
+let tx2: TxLease = ncp_db_tx_put(tx1, "status", "active", 0)
+db = ncp_db_tx_commit(db, tx2).unwrap_or(db)
 // Omitting commit/rollback or reusing tx0/tx1/tx2 is a compile-time error.
 ```
 
-## StrataQL Reference
+## NcpDbQL Reference
 
 | Category | Command |
 | :--- | :--- |
@@ -90,23 +90,23 @@ db = strata_tx_commit(db, tx2).unwrap_or(db)
 | **Time-Travel** | `AS OF <seq> GET <key>`, `HISTORY <key>` |
 | **Integrity & Ops** | `VERIFY`, `PROOF <seq>`, `REPLICATE FROM <seq>`, `EXPORT`, `IMPORT <json>`, `GC TTL`, `COMPACT`, `STATS` |
 
-## HTTP/1.1 API (`strata serve`)
+## HTTP/1.1 API (`ncp-db serve`)
 
 | Method & Route | Description |
 | :--- | :--- |
-| `GET /health` | Liveness check (`{"ok":true,"engine":"strata","version":"0.9.0"}`), always public |
-| `GET /metrics` | Prometheus text exposition metrics (`strata_seq`, `strata_live_keys`, `strata_wal_frames`, `strata_tables_total`, `strata_indexes_total`, `strata_index_hits_total`, `strata_vectors_total`, `strata_torn_tail_repaired`) |
+| `GET /health` | Liveness check (`{"ok":true,"engine":"ncp-db","version":"0.9.0"}`), always public |
+| `GET /metrics` | Prometheus text exposition metrics (`ncp_db_seq`, `ncp_db_live_keys`, `ncp_db_wal_frames`, `ncp_db_tables_total`, `ncp_db_indexes_total`, `ncp_db_index_hits_total`, `ncp_db_vectors_total`, `ncp_db_torn_tail_repaired`) |
 | `GET /stats` | Live key, table, vector, WAL frame counts & Merkle root |
 | `GET /verify` | Full on-disk BLAKE2b-256 WAL hash-chain verification |
-| `POST /query` | Execute any StrataQL statement in request body (supports `?tenant=<id>`) |
-| `POST /sql` | Execute SQL CRUD/DDL, catalog introspection, or StrataQL pass-through (supports `?tenant=<id>`) |
+| `POST /query` | Execute any NcpDbQL statement in request body (supports `?tenant=<id>`) |
+| `POST /sql` | Execute SQL CRUD/DDL, catalog introspection, or NcpDbQL pass-through (supports `?tenant=<id>`) |
 | `GET` / `PUT` / `DELETE /kv/<key>` | Direct tenant-scoped KV operations (`..` and `\` traversal rejected with `400`) |
 | `GET /replicate?since=<seq>` | Incremental verified WAL replication delta feed |
 | `POST /replicate` | Verify BLAKE2b hash chain & apply incoming WAL frames atomically (`409` on tamper/mismatch) |
 | `POST /gc` | Active TTL expiration sweep with durable `DEL` tombstones |
 | `GET /export` | Deterministic JSON backup export (supports `?tenant=<id>`, `Bearer` auth) |
 | `POST /import` | Restore KV entries from an `EXPORT` JSON bundle in a single atomic batch WAL write |
-| `POST /compact` | Atomically write `snapshot.strata` and reset `wal.strata` |
+| `POST /compact` | Atomically write `snapshot.ncpdb` and reset `wal.ncpdb` |
 
 ## Connect with DBeaver / `psql` / TablePlus (Native PostgreSQL Wire Protocol v3)
 
@@ -116,40 +116,40 @@ As of v0.7.0/v0.9.0, ncp-db includes a native pure-NC PostgreSQL Wire Protocol v
 - **Parameterized Queries** (`$1`, `$2`, ...) with safe literal escaping and binary/text format decoding
 - **Full SQL CRUD/DDL** (`CREATE TABLE [IF NOT EXISTS]`, `DROP TABLE [IF EXISTS]`, `INSERT INTO`, `SELECT ... [WHERE ...] [ORDER BY ... [ASC|DESC]] [LIMIT n] [OFFSET m]`, `UPDATE ... SET ... [WHERE ...]`, `DELETE FROM ... WHERE ...`, `CREATE INDEX`, `DROP INDEX`)
 - **Tenant-Isolated Introspection**: `pg_catalog.pg_tables`, `pg_catalog.pg_indexes`, `pg_catalog.pg_namespace`, `pg_catalog.pg_database`, `pg_catalog.pg_type`, `pg_catalog.pg_attribute`, `information_schema.tables`, `information_schema.columns`, `information_schema.schemata`
-- **StrataQL Pass-Through** directly inside any SQL client editor
+- **NcpDbQL Pass-Through** directly inside any SQL client editor
 
 ```bash
 # Start native pure-NC PostgreSQL v3 server directly (no Python bridge required)
-./strata pgwire --dir ./data --host 127.0.0.1 --port 5433 --auth-token YOUR_TOKEN
+./ncp-db pgwire --dir ./data --host 127.0.0.1 --port 5433 --auth-token YOUR_TOKEN
 ```
 
 **DBeaver / client connection settings** (New Connection → **PostgreSQL**):
 - **Host:** `127.0.0.1`
 - **Port:** `5433`
-- **Database:** `strata` (maps to `default` tenant, or specify any tenant name)
-- **Username:** `strata`
+- **Database:** `ncp-db` (maps to `default` tenant, or specify any tenant name)
+- **Username:** `ncp-db`
 - **Password:** `YOUR_TOKEN` (leave blank if `--auth-token` is omitted)
 - **SSL:** Disabled
 
-*Optional legacy HTTP bridge*: `tools/pgwire_bridge.py` remains in the repository for bridging PostgreSQL v3 to `strata serve`'s `POST /sql` endpoint:
+*Optional legacy HTTP bridge*: `tools/pgwire_bridge.py` remains in the repository for bridging PostgreSQL v3 to `ncp-db serve`'s `POST /sql` endpoint:
 
 ```bash
-./strata serve --dir ./data --port 7432 --auth-token YOUR_TOKEN
-python3 tools/pgwire_bridge.py --port 5433 --strata-url http://127.0.0.1:7432 --auth-token YOUR_TOKEN
+./ncp-db serve --dir ./data --port 7432 --auth-token YOUR_TOKEN
+python3 tools/pgwire_bridge.py --port 5433 --ncp-db-url http://127.0.0.1:7432 --auth-token YOUR_TOKEN
 ```
 
 ## Architecture & Module Map
 
 | Module | Capabilities (`uses`) | Responsibility |
 | :--- | :--- | :--- |
-| `src/types.nc` | `[]` (Pure) | `linear struct TxLease`, `StrataDb`, WAL/Stats/Query structs |
+| `src/types.nc` | `[]` (Pure) | `linear struct TxLease`, `NcpDb`, WAL/Stats/Query structs |
 | `src/merkle.nc` | `[]` (Pure) | BLAKE2b-256 Merkle tree, inclusion proofs, constant-time `ct_eq` verification |
 | `src/crypto_at_rest.nc` | `[]` (Pure) | `crypto_kdf`, XChaCha20-Poly1305 AEAD (`crypto_aead_encrypt`/`decrypt`), Keyed BLAKE2b-256 Encrypt-then-MAC (`ENC1\|...`) bound to `(tenant, key)` |
 | `src/wal_codec.nc` | `[]` (Pure) | Length-prefixed binary-safe WAL & snapshot encoder/decoder |
 | `src/vector.nc` | `[]` (Pure) | Deterministic Newton-Raphson `sqrt`, cosine similarity, exact Top-K search |
 | `src/engine.nc` | `[FS.Read, FS.Write, Clock]` | Crash-safe WAL, torn-tail repair, MVCC time-travel, tables, secondary indexes, vectors, linear TX, atomic compaction, replication, TTL GC, backup/import, AEAD storage |
-| `src/nql.nc` | `[FS.Read, FS.Write, Clock]` | StrataQL parser and dispatcher |
-| `src/sql.nc` | `[FS.Read, FS.Write, Clock]` | SQL CRUD/DDL layer, named columns matrix, tenant-isolated `pg_catalog`/`information_schema` introspection, StrataQL pass-through |
+| `src/nql.nc` | `[FS.Read, FS.Write, Clock]` | NcpDbQL parser and dispatcher |
+| `src/sql.nc` | `[FS.Read, FS.Write, Clock]` | SQL CRUD/DDL layer, named columns matrix, tenant-isolated `pg_catalog`/`information_schema` introspection, NcpDbQL pass-through |
 | `src/server.nc` | `[IO, FS.Read, FS.Write, Clock, Net.Listen]` | Zero-dependency HTTP/1.1 TCP server with optional constant-time Bearer auth |
 | `src/pgwire.nc` | `[IO, FS.Read, FS.Write, Clock, Net.Listen]` | Native pure-NC PostgreSQL Wire Protocol v3 server (Simple & Extended Query, `$1`/`$2` params) |
 | `src/main.nc` | `[IO, FS.Read, FS.Write, Clock, CLI, Net.Listen]` | CLI entry point, benchmark runner, and 19-test verification suite |
